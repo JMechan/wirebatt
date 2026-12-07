@@ -1,0 +1,457 @@
+//! Native Windows system tray icon, multi-level configuration menu, and Win32 message loop.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
+use tray_icon::{Icon, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage, SetTimer, TranslateMessage, MSG,
+    WM_TIMER,
+};
+
+use crate::config::{save_atomic, AppConfig};
+use crate::core::manager::{ManagerEvent, ManagerHandle, UiCommand};
+use crate::core::model::{BatteryLevel, DeviceSnapshot, PowerState};
+use crate::ui::icon::{render_battery_icon_rgba, select_icon_tone};
+
+/// Preset polling intervals exposed in the tray submenu (seconds).
+pub const POLL_PRESETS: [u64; 5] = [15, 30, 60, 120, 300];
+/// Preset low-battery notification thresholds exposed in the tray submenu (%).
+pub const THRESHOLD_PRESETS: [u8; 5] = [10, 15, 20, 25, 30];
+
+/// Callback invoked when a device triggers a low-battery notification.
+pub type LowBatteryCallback = Box<dyn FnMut(&str, BatteryLevel)>;
+/// Callback returning whether auto-start at Windows login is currently enabled.
+pub type IsAutostartCallback = Box<dyn FnMut() -> bool>;
+/// Callback toggling auto-start at Windows login and returning the resulting state.
+pub type ToggleAutostartCallback = Box<dyn FnMut(bool) -> Result<bool, String>>;
+
+/// Callbacks injected into the tray loop for platform notifications and autostart.
+pub struct TrayCallbacks {
+    pub on_low_battery: LowBatteryCallback,
+    pub is_autostart: IsAutostartCallback,
+    pub on_toggle_autostart: ToggleAutostartCallback,
+}
+
+impl Default for TrayCallbacks {
+    fn default() -> Self {
+        Self {
+            on_low_battery: Box::new(|name, level| {
+                tracing::info!("low battery: {name} -> {}", level.display_short());
+            }),
+            is_autostart: Box::new(|| false),
+            on_toggle_autostart: Box::new(Ok),
+        }
+    }
+}
+
+/// Formats a single device line for the tray menu.
+pub fn format_device_menu_label(dev: &DeviceSnapshot) -> String {
+    let suffix = match dev.state {
+        PowerState::Charging | PowerState::Full => " ⚡",
+        PowerState::Sleeping => " 💤",
+        PowerState::Discharging | PowerState::Offline => "",
+    };
+    format!(
+        "{} {} [{}]    {}{}",
+        dev.device_type.icon_prefix(),
+        dev.name,
+        dev.connection.label(),
+        dev.level.display_short(),
+        suffix
+    )
+}
+
+/// Formats the multi-line hover tooltip for the tray icon.
+pub fn format_tooltip(devices: &[DeviceSnapshot]) -> String {
+    if devices.is_empty() {
+        return "WireBatt: 未检测到已支持的无线设备".to_owned();
+    }
+    devices
+        .iter()
+        .map(|dev| {
+            let suffix = match dev.state {
+                PowerState::Charging | PowerState::Full => " ⚡",
+                PowerState::Sleeping => " 💤",
+                PowerState::Discharging | PowerState::Offline => "",
+            };
+            format!("{}: {}{}", dev.name, dev.level.display_short(), suffix)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats the polling-interval submenu title, preserving arbitrary custom values.
+pub fn format_poll_submenu_title(poll_secs: u64) -> String {
+    format!("⏱️ 轮询间隔 ({poll_secs}秒)")
+}
+
+/// Formats the low-battery notification submenu title, preserving custom thresholds.
+pub fn format_alert_submenu_title(enabled: bool, threshold: u8) -> String {
+    if enabled {
+        format!("🔔 低电通知 ({threshold}%)")
+    } else {
+        "🔔 低电通知 (已关闭)".to_owned()
+    }
+}
+
+struct MenuIds {
+    refresh: MenuId,
+    poll_items: Vec<(u64, MenuId)>,
+    alert_toggle: MenuId,
+    threshold_items: Vec<(u8, MenuId)>,
+    open_config: MenuId,
+    export_diag: MenuId,
+    autostart: MenuId,
+    quit: MenuId,
+}
+
+fn build_tray_menu(
+    devices: &[DeviceSnapshot],
+    config: &AppConfig,
+    autostart_enabled: bool,
+) -> Result<(Menu, MenuIds), String> {
+    let menu = Menu::new();
+
+    if devices.is_empty() {
+        let placeholder = MenuItem::new("未检测到已支持的无线设备", false, None);
+        menu.append(&placeholder).map_err(|e| e.to_string())?;
+    } else {
+        for dev in devices {
+            let item = MenuItem::new(format_device_menu_label(dev), true, None);
+            menu.append(&item).map_err(|e| e.to_string())?;
+        }
+    }
+
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+
+    let refresh_item = MenuItem::new("🔄 立即刷新", true, None);
+    let refresh_id = refresh_item.id().clone();
+    menu.append(&refresh_item).map_err(|e| e.to_string())?;
+
+    let poll_submenu = Submenu::new(
+        format_poll_submenu_title(config.general.poll_interval_secs),
+        true,
+    );
+    let mut poll_items = Vec::with_capacity(POLL_PRESETS.len());
+    for secs in POLL_PRESETS {
+        let label = if secs == 60 {
+            "60 秒 (默认)".to_owned()
+        } else {
+            format!("{secs} 秒")
+        };
+        let checked = config.general.poll_interval_secs == secs;
+        let item = CheckMenuItem::new(label, true, checked, None);
+        poll_items.push((secs, item.id().clone()));
+        poll_submenu.append(&item).map_err(|e| e.to_string())?;
+    }
+    menu.append(&poll_submenu).map_err(|e| e.to_string())?;
+
+    let alert_submenu = Submenu::new(
+        format_alert_submenu_title(
+            config.notification.low_battery_enabled,
+            config.notification.low_battery_threshold,
+        ),
+        true,
+    );
+    let alert_toggle_item = CheckMenuItem::new(
+        "启用低电通知",
+        true,
+        config.notification.low_battery_enabled,
+        None,
+    );
+    let alert_toggle_id = alert_toggle_item.id().clone();
+    alert_submenu
+        .append(&alert_toggle_item)
+        .map_err(|e| e.to_string())?;
+    alert_submenu
+        .append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+
+    let mut threshold_items = Vec::with_capacity(THRESHOLD_PRESETS.len());
+    for pct in THRESHOLD_PRESETS {
+        let label = if pct == 20 {
+            "20% (默认)".to_owned()
+        } else {
+            format!("{pct}%")
+        };
+        let checked = config.notification.low_battery_enabled
+            && config.notification.low_battery_threshold == pct;
+        let item = CheckMenuItem::new(label, true, checked, None);
+        threshold_items.push((pct, item.id().clone()));
+        alert_submenu.append(&item).map_err(|e| e.to_string())?;
+    }
+    menu.append(&alert_submenu).map_err(|e| e.to_string())?;
+
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+
+    let open_config_item = MenuItem::new("📝 打开配置文件", true, None);
+    let open_config_id = open_config_item.id().clone();
+    menu.append(&open_config_item).map_err(|e| e.to_string())?;
+
+    let export_diag_item = MenuItem::new("📋 导出设备诊断报告", true, None);
+    let export_diag_id = export_diag_item.id().clone();
+    menu.append(&export_diag_item).map_err(|e| e.to_string())?;
+
+    let autostart_item = CheckMenuItem::new("⚙️ 开机自启", true, autostart_enabled, None);
+    let autostart_id = autostart_item.id().clone();
+    menu.append(&autostart_item).map_err(|e| e.to_string())?;
+
+    let quit_item = MenuItem::new("❌ 退出", true, None);
+    let quit_id = quit_item.id().clone();
+    menu.append(&quit_item).map_err(|e| e.to_string())?;
+
+    Ok((
+        menu,
+        MenuIds {
+            refresh: refresh_id,
+            poll_items,
+            alert_toggle: alert_toggle_id,
+            threshold_items,
+            open_config: open_config_id,
+            export_diag: export_diag_id,
+            autostart: autostart_id,
+            quit: quit_id,
+        },
+    ))
+}
+
+fn build_tray_icon(devices: &[DeviceSnapshot], low_threshold: u8) -> Result<Icon, String> {
+    let (tone, pct) = select_icon_tone(devices, low_threshold);
+    let (rgba, w, h) = render_battery_icon_rgba(tone, pct);
+    Icon::from_rgba(rgba, w, h).map_err(|e| format!("failed to build tray RGBA icon: {e}"))
+}
+
+fn open_config_in_editor(config_path: &Path, config: &AppConfig) {
+    if !config_path.exists() {
+        if let Err(err) = save_atomic(config_path, config) {
+            tracing::warn!("failed to initialize config file before opening: {err}");
+            return;
+        }
+    }
+    if let Err(err) = Command::new("notepad.exe").arg(config_path).spawn() {
+        tracing::warn!(
+            "failed to launch notepad for {}: {err}",
+            config_path.display()
+        );
+    }
+}
+
+/// Runs the native Windows tray icon and message loop until the user quits.
+pub fn run_tray(
+    handle: &ManagerHandle,
+    config_path: PathBuf,
+    initial_config: AppConfig,
+    mut callbacks: TrayCallbacks,
+) -> Result<(), String> {
+    let mut devices: Vec<DeviceSnapshot> = Vec::new();
+    let mut config = initial_config;
+    let mut autostart_enabled = (callbacks.is_autostart)();
+
+    let (initial_menu, mut menu_ids) = build_tray_menu(&devices, &config, autostart_enabled)?;
+    let initial_icon = build_tray_icon(&devices, config.notification.low_battery_threshold)?;
+
+    let tray_icon = TrayIconBuilder::new()
+        .with_icon(initial_icon)
+        .with_tooltip(format_tooltip(&devices))
+        .with_menu(Box::new(initial_menu))
+        .with_menu_on_left_click(true)
+        .build()
+        .map_err(|e| format!("failed to create tray icon: {e}"))?;
+
+    let menu_rx = MenuEvent::receiver();
+    let tray_rx = TrayIconEvent::receiver();
+
+    // SAFETY: Standard thread-local Win32 timer to wake GetMessageW every 100ms for channel polling.
+    let timer_id = unsafe { SetTimer(None, 0, 100, None) };
+
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 message pump on the tray UI thread.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if msg.message != WM_TIMER
+            && handle.events().is_empty()
+            && menu_rx.is_empty()
+            && tray_rx.is_empty()
+        {
+            continue;
+        }
+
+        let mut needs_menu_refresh = false;
+        let mut needs_icon_refresh = false;
+
+        while let Ok(event) = handle.events().try_recv() {
+            match event {
+                ManagerEvent::DevicesUpdated(updated) => {
+                    devices = updated;
+                    needs_menu_refresh = true;
+                    needs_icon_refresh = true;
+                }
+                ManagerEvent::ConfigSaved(saved) => {
+                    config = saved;
+                    needs_menu_refresh = true;
+                    needs_icon_refresh = true;
+                }
+                ManagerEvent::LowBatteryTriggered {
+                    device_name, level, ..
+                } => {
+                    (callbacks.on_low_battery)(&device_name, level);
+                }
+                ManagerEvent::DiagExported(res) => match res {
+                    Ok(path) => tracing::info!("diagnostic report exported to {}", path.display()),
+                    Err(err) => tracing::warn!("diagnostic export failed: {err}"),
+                },
+            }
+        }
+
+        let mut should_quit = false;
+        while let Ok(event) = menu_rx.try_recv() {
+            let id = event.id;
+            if id == menu_ids.quit {
+                should_quit = true;
+                break;
+            } else if id == menu_ids.refresh {
+                let _ = handle.send(UiCommand::RefreshNow);
+            } else if id == menu_ids.alert_toggle {
+                let _ = handle.send(UiCommand::SetLowBatteryAlert {
+                    enabled: !config.notification.low_battery_enabled,
+                    threshold: config.notification.low_battery_threshold,
+                });
+            } else if id == menu_ids.open_config {
+                open_config_in_editor(&config_path, &config);
+            } else if id == menu_ids.export_diag {
+                let diag_path = config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("wirebatt-diag.txt");
+                let _ = handle.send(UiCommand::ExportDiag(diag_path));
+            } else if id == menu_ids.autostart {
+                match (callbacks.on_toggle_autostart)(!autostart_enabled) {
+                    Ok(next_state) => {
+                        autostart_enabled = next_state;
+                        needs_menu_refresh = true;
+                    }
+                    Err(err) => tracing::warn!("failed to toggle autostart: {err}"),
+                }
+            } else if let Some((secs, _)) = menu_ids.poll_items.iter().find(|(_, pid)| *pid == id) {
+                let _ = handle.send(UiCommand::SetPollInterval(*secs));
+            } else if let Some((pct, _)) =
+                menu_ids.threshold_items.iter().find(|(_, tid)| *tid == id)
+            {
+                let _ = handle.send(UiCommand::SetLowBatteryAlert {
+                    enabled: true,
+                    threshold: *pct,
+                });
+            }
+        }
+
+        while let Ok(tray_event) = tray_rx.try_recv() {
+            if let TrayIconEvent::Click {
+                button_state: MouseButtonState::Up,
+                ..
+            } = tray_event
+            {
+                let _ = handle.send(UiCommand::RefreshNow);
+            }
+        }
+
+        if should_quit {
+            unsafe { PostQuitMessage(0) };
+            break;
+        }
+
+        if needs_menu_refresh {
+            match build_tray_menu(&devices, &config, autostart_enabled) {
+                Ok((new_menu, new_ids)) => {
+                    tray_icon.set_menu(Some(Box::new(new_menu)));
+                    menu_ids = new_ids;
+                }
+                Err(err) => tracing::warn!("failed to rebuild tray menu: {err}"),
+            }
+        }
+
+        if needs_icon_refresh {
+            if let Ok(icon) = build_tray_icon(&devices, config.notification.low_battery_threshold) {
+                if let Err(err) = tray_icon.set_icon(Some(icon)) {
+                    tracing::warn!("failed to update tray icon: {err}");
+                }
+            }
+            if let Err(err) = tray_icon.set_tooltip(Some(format_tooltip(&devices))) {
+                tracing::warn!("failed to update tray tooltip: {err}");
+            }
+        }
+    }
+
+    if timer_id != 0 {
+        // SAFETY: Matches thread-local timer created above.
+        unsafe {
+            let _ = KillTimer(None, timer_id);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use crate::core::model::{ConnectionType, DeviceType};
+
+    use super::*;
+
+    #[test]
+    fn formats_device_labels_tooltips_and_custom_submenu_titles() {
+        let now = Instant::now();
+        let mouse = DeviceSnapshot {
+            id: "atk:373b:1216".to_owned(),
+            name: "ATK 蜻蜓 A9 Plus".to_owned(),
+            device_type: DeviceType::Mouse,
+            connection: ConnectionType::Wireless24G,
+            level: BatteryLevel::Percent(86),
+            state: PowerState::Sleeping,
+            voltage_mv: Some(4050),
+            last_updated: now,
+        };
+        let gamepad = DeviceSnapshot {
+            id: "leadjoy:hid:3537:1020".to_owned(),
+            name: "LeadJoy Xeno Pro".to_owned(),
+            device_type: DeviceType::Gamepad,
+            connection: ConnectionType::Wireless24G,
+            level: BatteryLevel::Percent(65),
+            state: PowerState::Charging,
+            voltage_mv: None,
+            last_updated: now,
+        };
+
+        assert_eq!(
+            format_device_menu_label(&mouse),
+            "🖱️ ATK 蜻蜓 A9 Plus [2.4G]    86% 💤"
+        );
+        assert_eq!(
+            format_device_menu_label(&gamepad),
+            "🎮 LeadJoy Xeno Pro [2.4G]    65% ⚡"
+        );
+        assert_eq!(format_tooltip(&[]), "WireBatt: 未检测到已支持的无线设备");
+        assert_eq!(
+            format_tooltip(&[mouse, gamepad]),
+            "ATK 蜻蜓 A9 Plus: 86% 💤\nLeadJoy Xeno Pro: 65% ⚡"
+        );
+        assert_eq!(format_poll_submenu_title(45), "⏱️ 轮询间隔 (45秒)");
+        assert_eq!(format_alert_submenu_title(true, 18), "🔔 低电通知 (18%)");
+        assert_eq!(
+            format_alert_submenu_title(false, 20),
+            "🔔 低电通知 (已关闭)"
+        );
+    }
+}

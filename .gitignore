@@ -1,0 +1,8 @@
+/target
+*.log
+diag.txt
+diag-*.txt
+wirebatt-diag*.txt
+config.toml
+.env
+.env.*

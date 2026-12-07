@@ -1,0 +1,148 @@
+//! Generic Vendor HID transport, bus scanning, and byte formatting helpers.
+
+use std::ffi::CString;
+
+use hidapi::{HidApi, HidDevice};
+
+use crate::core::bus::{BusScanner, HidDeviceInfo};
+use crate::core::model::DeviceError;
+
+/// Default read timeout for HID queries in milliseconds (200-500ms recommended).
+pub const DEFAULT_HID_TIMEOUT_MS: i32 = 300;
+
+/// Formats a byte slice as space-separated uppercase hexadecimal bytes.
+pub fn format_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Synchronous request/response transport over a single HID interface.
+pub trait HidTransport: Send {
+    /// Writes `request` and reads response bytes into `response` within `timeout_ms`.
+    fn write_and_read(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+        timeout_ms: i32,
+    ) -> Result<usize, DeviceError>;
+}
+
+/// Real `hidapi` implementation of [`HidTransport`].
+pub struct HidApiTransport {
+    device: HidDevice,
+}
+
+impl HidApiTransport {
+    /// Wraps an already opened [`HidDevice`].
+    pub fn new(device: HidDevice) -> Self {
+        Self { device }
+    }
+
+    /// Reads the HID Report Descriptor bytes for diagnostic inspection.
+    pub fn report_descriptor(&self) -> Result<Vec<u8>, DeviceError> {
+        let mut buf = [0u8; 4096];
+        let len = self
+            .device
+            .get_report_descriptor(&mut buf)
+            .map_err(|e| DeviceError::Io(format!("get_report_descriptor failed: {e}")))?;
+        Ok(buf[..len].to_vec())
+    }
+
+    /// Performs a passive read without writing a request (useful for diagnostics).
+    pub fn read_passive(
+        &mut self,
+        response: &mut [u8],
+        timeout_ms: i32,
+    ) -> Result<usize, DeviceError> {
+        let read_len = self
+            .device
+            .read_timeout(response, timeout_ms)
+            .map_err(|e| DeviceError::Io(format!("hid passive read failed: {e}")))?;
+        if read_len == 0 {
+            return Err(DeviceError::Timeout);
+        }
+        Ok(read_len)
+    }
+}
+
+impl HidTransport for HidApiTransport {
+    fn write_and_read(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+        timeout_ms: i32,
+    ) -> Result<usize, DeviceError> {
+        self.device
+            .write(request)
+            .map_err(|e| DeviceError::Io(format!("hid write failed: {e}")))?;
+
+        let read_len = self
+            .device
+            .read_timeout(response, timeout_ms)
+            .map_err(|e| DeviceError::Io(format!("hid read failed: {e}")))?;
+
+        if read_len == 0 {
+            return Err(DeviceError::Timeout);
+        }
+
+        Ok(read_len)
+    }
+}
+
+/// Opens a HID interface by its OS device path.
+pub fn open_hid_by_path(api: &HidApi, path: &str) -> Result<HidApiTransport, DeviceError> {
+    let c_path = CString::new(path)
+        .map_err(|_| DeviceError::Io("HID device path contains interior NUL byte".to_owned()))?;
+    let device = api
+        .open_path(&c_path)
+        .map_err(|e| DeviceError::Io(format!("failed to open HID path '{path}': {e}")))?;
+    Ok(HidApiTransport::new(device))
+}
+
+/// Real USB/HID bus scanner backed by `hidapi`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HidBusScanner;
+
+impl HidBusScanner {
+    /// Creates a new [`HidBusScanner`].
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl BusScanner for HidBusScanner {
+    fn scan(&self) -> Result<Vec<HidDeviceInfo>, DeviceError> {
+        let api = HidApi::new()
+            .map_err(|e| DeviceError::Io(format!("failed to initialize HidApi: {e}")))?;
+
+        let mut list = Vec::new();
+        for info in api.device_list() {
+            list.push(HidDeviceInfo {
+                path: info.path().to_string_lossy().into_owned(),
+                vendor_id: info.vendor_id(),
+                product_id: info.product_id(),
+                usage_page: info.usage_page(),
+                usage: info.usage(),
+                interface_number: info.interface_number(),
+                manufacturer: info.manufacturer_string().map(str::to_owned),
+                product: info.product_string().map(str::to_owned),
+                serial_number: info.serial_number().map(str::to_owned),
+            });
+        }
+        Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_hex_produces_uppercase_space_separated_bytes() {
+        assert_eq!(format_hex(&[0x08, 0x04, 0x00, 0x49]), "08 04 00 49");
+        assert_eq!(format_hex(&[]), "");
+    }
+}

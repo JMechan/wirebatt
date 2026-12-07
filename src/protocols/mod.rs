@@ -1,0 +1,7 @@
+//! Reusable low-level hardware communication protocols.
+
+pub mod compx_nordic52;
+pub mod compx_nordic54;
+pub mod hid_vendor;
+pub mod leadjoy_zhiwan;
+pub mod xinput;

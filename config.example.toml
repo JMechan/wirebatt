@@ -1,0 +1,26 @@
+[general]
+# 常规放电状态轮询间隔（秒），默认 60，可通过托盘菜单直接修改
+poll_interval_secs = 60
+# 充电/唤醒/热插拔后的快速轮询间隔（秒）
+fast_poll_interval_secs = 5
+
+[notification]
+# 是否开启低电通知，默认开启，可通过托盘菜单切换
+low_battery_enabled = true
+# 低电提醒阈值（百分比 1..=99），默认 20，可通过托盘菜单直接修改
+low_battery_threshold = 20
+# 恢复回差（百分比），电量回升超过 threshold + hysteresis 后才允许再次提醒
+hysteresis_percent = 5
+
+# 自定义设备别名（按稳定 ID 或 VID:PID 匹配）
+[aliases]
+"1234:5678" = "My Wireless Mouse"
+
+# 外部设备注册表：复用已有协议，无需改代码
+# 支持协议示例：compx_nordic52 / compx_nordic54 / leadjoy_zhiwan
+[[custom_devices]]
+name = "Example Wireless Mouse"
+device_type = "mouse"
+protocol = "compx_nordic52"
+vid = 0x1234
+pid = 0x5678
