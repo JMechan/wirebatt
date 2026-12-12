@@ -11,12 +11,14 @@ use crate::protocols::hid_vendor::{
     format_hex, open_hid_by_path, HidBusScanner, HidTransport, DEFAULT_HID_TIMEOUT_MS,
 };
 use crate::protocols::xinput::{scan_xinput_slots, XInputSlotInfo};
-use crate::protocols::{compx_nordic52, compx_nordic54, leadjoy_zhiwan};
+use crate::protocols::{compx_nordic52, compx_nordic54, gamesir_sapjoy, leadjoy_zhiwan};
 
 /// Known vendor IDs for ATK / VGN / MADLIONS receivers.
 const ATK_VIDS: [u16; 2] = [0x373B, 0x3554];
-/// Known vendor IDs for LeadJoy / GameSir / LiteEMF receivers.
-const LEADJOY_VIDS: [u16; 3] = [0x3537, 0x2DC8, 0x4131];
+/// Known vendor IDs for GameSir SapJoy receivers.
+const GAMESIR_VIDS: [u16; 1] = [0x3537];
+/// Known vendor IDs for LeadJoy / LiteEMF receivers.
+const LEADJOY_VIDS: [u16; 2] = [0x2DC8, 0x4131];
 
 /// Result of probing a candidate vendor HID collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,20 +49,24 @@ pub fn classify_suspect(info: &HidDeviceInfo) -> Option<&'static str> {
         || name_lower.contains("atk")
         || name_lower.contains("vgn")
         || name_lower.contains("madlions");
+    let is_gamesir = GAMESIR_VIDS.contains(&info.vendor_id)
+        || name_lower.contains("gamesir")
+        || name_lower.contains("tarantula");
     let is_leadjoy = LEADJOY_VIDS.contains(&info.vendor_id)
         || name_lower.contains("leadjoy")
         || name_lower.contains("xeno")
-        || name_lower.contains("gamesir")
         || name_lower.contains("liteemf");
     let is_vendor = info.usage_page >= 0xFF00;
 
-    match (is_atk, is_leadjoy, is_vendor) {
-        (true, _, true) => Some("SUSPECT: ATK + Vendor HID"),
-        (true, _, false) => Some("SUSPECT: ATK"),
-        (_, true, true) => Some("SUSPECT: LeadJoy/LiteEMF + Vendor HID"),
-        (_, true, false) => Some("SUSPECT: LeadJoy/LiteEMF"),
-        (false, false, true) => Some("VENDOR HID (usage_page >= 0xFF00)"),
-        (false, false, false) => None,
+    match (is_atk, is_gamesir, is_leadjoy, is_vendor) {
+        (true, _, _, true) => Some("SUSPECT: ATK + Vendor HID"),
+        (true, _, _, false) => Some("SUSPECT: ATK"),
+        (_, true, _, true) => Some("SUSPECT: GameSir + Vendor HID"),
+        (_, true, _, false) => Some("SUSPECT: GameSir"),
+        (_, _, true, true) => Some("SUSPECT: LeadJoy/LiteEMF + Vendor HID"),
+        (_, _, true, false) => Some("SUSPECT: LeadJoy/LiteEMF"),
+        (false, false, false, true) => Some("VENDOR HID (usage_page >= 0xFF00)"),
+        (false, false, false, false) => None,
     }
 }
 
@@ -73,6 +79,20 @@ pub fn is_atk_probe_candidate(info: &HidDeviceInfo) -> bool {
     is_atk_collection || is_atk_vid_vendor
 }
 
+/// Returns whether a HID interface should be inspected as a GameSir SapJoy (`0xFFA0`) interface.
+pub fn is_gamesir_probe_candidate(info: &HidDeviceInfo) -> bool {
+    let name_lower = format!(
+        "{} {}",
+        info.manufacturer.as_deref().unwrap_or_default(),
+        info.product.as_deref().unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    info.usage_page == gamesir_sapjoy::USAGE_PAGE
+        && (GAMESIR_VIDS.contains(&info.vendor_id)
+            || name_lower.contains("gamesir")
+            || name_lower.contains("tarantula"))
+}
+
 /// Returns whether a HID interface should be inspected as a LeadJoy/LiteEMF vendor interface.
 pub fn is_leadjoy_probe_candidate(info: &HidDeviceInfo) -> bool {
     let name_lower = format!(
@@ -82,6 +102,7 @@ pub fn is_leadjoy_probe_candidate(info: &HidDeviceInfo) -> bool {
     )
     .to_ascii_lowercase();
     info.usage_page >= 0xFF00
+        && info.usage_page != gamesir_sapjoy::USAGE_PAGE
         && (LEADJOY_VIDS.contains(&info.vendor_id)
             || name_lower.contains("leadjoy")
             || name_lower.contains("xeno")
@@ -258,6 +279,78 @@ fn probe_atk_interface(api: &HidApi, dev: &HidDeviceInfo, probes: &mut Vec<AtkPr
     probes.push(o64);
 }
 
+fn probe_gamesir_interface(api: &HidApi, dev: &HidDeviceInfo, probes: &mut Vec<AtkProbeOutcome>) {
+    let request = gamesir_sapjoy::build_battery_query();
+    let mut outcome = AtkProbeOutcome {
+        protocol_label: "GameSir-SapJoy".to_owned(),
+        vid: dev.vendor_id,
+        pid: dev.product_id,
+        usage_page: dev.usage_page,
+        usage: dev.usage,
+        path: dev.path.clone(),
+        report_descriptor_hex: None,
+        request_hex: format_hex(&request[..8]),
+        raw_response_hex: None,
+        parsed_summary: None,
+        error: None,
+    };
+
+    match open_hid_by_path(api, &dev.path) {
+        Ok(mut transport) => {
+            if let Ok(desc) = transport.report_descriptor() {
+                outcome.report_descriptor_hex = Some(format_hex(&desc));
+            }
+            // Drain any stale queued reports before issuing the query.
+            let mut drain_buf = [0u8; gamesir_sapjoy::INPUT_PACKET_LEN];
+            for _ in 0..16 {
+                if transport.read_passive(&mut drain_buf, 5).is_err() {
+                    break;
+                }
+            }
+
+            let mut buf = [0u8; gamesir_sapjoy::INPUT_PACKET_LEN];
+            match transport.write_and_read(&request, &mut buf, DEFAULT_HID_TIMEOUT_MS) {
+                Ok(mut len) => {
+                    let mut frames = vec![format_hex(&buf[..len])];
+                    let mut parsed_result = gamesir_sapjoy::parse_battery_response(&buf[..len]);
+                    if parsed_result.is_err() {
+                        for _ in 0..6 {
+                            match transport.read_passive(&mut buf, 120) {
+                                Ok(n) => {
+                                    len = n;
+                                    frames.push(format_hex(&buf[..len]));
+                                    parsed_result =
+                                        gamesir_sapjoy::parse_battery_response(&buf[..len]);
+                                    if parsed_result.is_ok() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    outcome.raw_response_hex = Some(frames.join("\n        "));
+                    match parsed_result {
+                        Ok(parsed) => {
+                            outcome.parsed_summary = Some(format!(
+                                "pct={:?} | raw=0x{:02X} | charging={} | sleeping={}",
+                                parsed.percentage,
+                                parsed.raw_battery,
+                                parsed.is_charging,
+                                parsed.is_sleeping
+                            ));
+                        }
+                        Err(err) => outcome.error = Some(format!("parse error: {err}")),
+                    }
+                }
+                Err(err) => outcome.error = Some(err.to_string()),
+            }
+        }
+        Err(err) => outcome.error = Some(err.to_string()),
+    }
+    probes.push(outcome);
+}
+
 fn probe_leadjoy_interface(api: &HidApi, dev: &HidDeviceInfo, probes: &mut Vec<AtkProbeOutcome>) {
     let request = leadjoy_zhiwan::build_battery_query();
     let mut outcome = AtkProbeOutcome {
@@ -321,16 +414,23 @@ pub fn run_diagnostics() -> String {
         .iter()
         .filter(|d| is_atk_probe_candidate(d))
         .collect();
+    let gs_candidates: Vec<&HidDeviceInfo> = hid_devices
+        .iter()
+        .filter(|d| is_gamesir_probe_candidate(d))
+        .collect();
     let lj_candidates: Vec<&HidDeviceInfo> = hid_devices
         .iter()
         .filter(|d| is_leadjoy_probe_candidate(d))
         .collect();
 
-    if !atk_candidates.is_empty() || !lj_candidates.is_empty() {
+    if !atk_candidates.is_empty() || !gs_candidates.is_empty() || !lj_candidates.is_empty() {
         match HidApi::new() {
             Ok(api) => {
                 for dev in atk_candidates {
                     probe_atk_interface(&api, dev, &mut probes);
+                }
+                for dev in gs_candidates {
+                    probe_gamesir_interface(&api, dev, &mut probes);
                 }
                 for dev in lj_candidates {
                     probe_leadjoy_interface(&api, dev, &mut probes);
@@ -387,12 +487,19 @@ mod tests {
         assert_eq!(classify_suspect(&atk), Some("SUSPECT: ATK + Vendor HID"));
         assert!(is_atk_probe_candidate(&atk));
 
+        let gs = mk_hid(0x3537, 0x103E, 0xFFA0, 0x0001, Some("GameSir-Dongle"));
+        assert_eq!(classify_suspect(&gs), Some("SUSPECT: GameSir + Vendor HID"));
+        assert!(is_gamesir_probe_candidate(&gs));
+        assert!(!is_leadjoy_probe_candidate(&gs));
+        assert!(!is_atk_probe_candidate(&gs));
+
         let lj = mk_hid(0x4131, 0x3519, 0xFF80, 0x0001, Some("Controller"));
         assert_eq!(
             classify_suspect(&lj),
             Some("SUSPECT: LeadJoy/LiteEMF + Vendor HID")
         );
         assert!(is_leadjoy_probe_candidate(&lj));
+        assert!(!is_gamesir_probe_candidate(&lj));
         assert!(!is_atk_probe_candidate(&lj));
 
         let std_kb = mk_hid(0x046D, 0xC52B, 0x0001, 0x0006, Some("Keyboard"));

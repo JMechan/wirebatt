@@ -13,12 +13,14 @@ use crate::core::model::{
 };
 use crate::core::provider::{DeviceHandle, DeviceProvider};
 use crate::devices::atk::TransportFactory;
+use crate::devices::gamesir::is_gamesir_vendor_hid;
+use crate::protocols::gamesir_sapjoy;
 use crate::protocols::hid_vendor::{open_hid_by_path, HidTransport, DEFAULT_HID_TIMEOUT_MS};
 use crate::protocols::leadjoy_zhiwan;
 use crate::protocols::xinput::{scan_xinput_slots, XInputBatteryType, XInputSlotInfo};
 
-/// Known Vendor IDs for LeadJoy / GameSir / LiteEMF receivers.
-pub const LEADJOY_VIDS: [u16; 3] = [0x3537, 0x2DC8, 0x4131];
+/// Known Vendor IDs for LeadJoy / LiteEMF receivers.
+pub const LEADJOY_VIDS: [u16; 2] = [0x2DC8, 0x4131];
 
 /// Optional packet decoder for LeadJoy Vendor HID battery frames.
 pub type LeadJoyPacketDecoder =
@@ -142,7 +144,7 @@ impl LeadJoyHidProvider {
 
 /// Returns whether `info` is a known LeadJoy/LiteEMF vendor HID interface.
 pub fn is_leadjoy_vendor_hid(info: &HidDeviceInfo) -> bool {
-    if info.usage_page < 0xFF00 {
+    if info.usage_page < 0xFF00 || info.usage_page == gamesir_sapjoy::USAGE_PAGE {
         return false;
     }
     let text = format!(
@@ -303,7 +305,10 @@ impl DeviceProvider for LeadJoyXInputProvider {
     }
 
     fn discover(&self, bus: &BusSnapshot) -> Vec<Box<dyn DeviceHandle>> {
-        let has_leadjoy_vendor_hid = bus.hid_devices().iter().any(is_leadjoy_vendor_hid);
+        let has_vendor_gamepad_hid = bus
+            .hid_devices()
+            .iter()
+            .any(|dev| is_leadjoy_vendor_hid(dev) || is_gamesir_vendor_hid(dev));
 
         (self.scanner)()
             .into_iter()
@@ -312,7 +317,7 @@ impl DeviceProvider for LeadJoyXInputProvider {
                     return false;
                 }
                 // Avoid duplicate gamepad entry when Vendor HID already claimed the wired-spoofing receiver.
-                if has_leadjoy_vendor_hid && slot.battery_type == XInputBatteryType::Wired {
+                if has_vendor_gamepad_hid && slot.battery_type == XInputBatteryType::Wired {
                     return false;
                 }
                 true
@@ -653,5 +658,35 @@ mod tests {
 
         assert!(matches!(handles[0].poll(), Err(DeviceError::Timeout)));
         assert!(matches!(handles[0].poll(), Err(DeviceError::Disconnected)));
+    }
+
+    #[test]
+    fn gamesir_ffa0_is_not_claimed_by_leadjoy_and_suppresses_wired_xinput() {
+        let config = AppConfig::default();
+        let bus = BusSnapshot::from_hid_devices(vec![HidDeviceInfo {
+            path: "mock://gamesir/ffa0".to_owned(),
+            vendor_id: 0x3537,
+            product_id: 0x103E,
+            usage_page: 0xFFA0,
+            usage: 0x0001,
+            interface_number: 1,
+            manufacturer: Some(" ".to_owned()),
+            product: Some("GameSir-Dongle".to_owned()),
+            serial_number: Some("5E6FFE57".to_owned()),
+        }]);
+
+        let factory: TransportFactory = Arc::new(|_| Ok(Box::new(NoopTransport)));
+        let lj_provider = LeadJoyHidProvider::with_factory(&config, factory, None);
+        assert!(lj_provider.discover(&bus).is_empty());
+
+        let scanner: XInputScannerFn = Arc::new(|| {
+            vec![XInputSlotInfo {
+                user_index: 0,
+                battery_type: XInputBatteryType::Wired,
+                level: BatteryLevel::Unknown,
+            }]
+        });
+        let xinput_provider = LeadJoyXInputProvider::with_scanner(&config, scanner);
+        assert!(xinput_provider.discover(&bus).is_empty());
     }
 }

@@ -28,6 +28,13 @@ pub trait HidTransport: Send {
         response: &mut [u8],
         timeout_ms: i32,
     ) -> Result<usize, DeviceError>;
+
+    /// Reads an additional input report without writing a new request.
+    ///
+    /// Useful for devices that stream idle/keepalive frames before the actual command reply.
+    fn read_next(&mut self, _response: &mut [u8], _timeout_ms: i32) -> Result<usize, DeviceError> {
+        Err(DeviceError::Timeout)
+    }
 }
 
 /// Real `hidapi` implementation of [`HidTransport`].
@@ -89,6 +96,10 @@ impl HidTransport for HidApiTransport {
         }
 
         Ok(read_len)
+    }
+
+    fn read_next(&mut self, response: &mut [u8], timeout_ms: i32) -> Result<usize, DeviceError> {
+        self.read_passive(response, timeout_ms)
     }
 }
 
