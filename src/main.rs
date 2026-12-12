@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use crossbeam_channel::Sender;
 use tracing_subscriber::EnvFilter;
 use wirebatt::config::{load_from_path, resolve_config_path};
 use wirebatt::core::manager::{spawn_manager, ManagerEvent, UiCommand};
 use wirebatt::core::model::format_watch_line;
-use wirebatt::devices::build_default_registry;
+use wirebatt::devices::build_default_registry_with_bt_push;
 use wirebatt::platform;
-use wirebatt::platform::device_notify::DeviceNotifyListener;
+use wirebatt::platform::bluetooth_notify::{BluetoothEventMonitor, BluetoothPushRegistry};
+use wirebatt::platform::device_notify::{DeviceNotifyEvent, DeviceNotifyListener};
 use wirebatt::protocols::hid_vendor::HidBusScanner;
 use wirebatt::ui::tray::{run_tray, TrayCallbacks};
 use wirebatt::{diag, parse_args, usage_text, CliMode, FileConfigBackend, LiveDiagBackend};
@@ -21,17 +24,52 @@ fn init_tracing() {
         .try_init();
 }
 
+fn start_device_notify_listener(cmd_tx: Sender<UiCommand>) -> Option<DeviceNotifyListener> {
+    match DeviceNotifyListener::start_events(move |ev| {
+        let cmd = match ev {
+            DeviceNotifyEvent::InterfaceChanged => UiCommand::HotplugDetected,
+            DeviceNotifyEvent::SystemResume => UiCommand::SystemResumed,
+        };
+        let _ = cmd_tx.send(cmd);
+    }) {
+        Ok(listener) => Some(listener),
+        Err(err) => {
+            tracing::warn!("failed to start USB/power event listener: {err}");
+            None
+        }
+    }
+}
+
+fn start_bluetooth_event_monitor(
+    enabled: bool,
+    bt_push: Arc<BluetoothPushRegistry>,
+    cmd_tx: Sender<UiCommand>,
+) -> Option<BluetoothEventMonitor> {
+    match BluetoothEventMonitor::start(enabled, bt_push, cmd_tx) {
+        Ok(monitor) => Some(monitor),
+        Err(err) => {
+            tracing::warn!("failed to start Bluetooth event monitor: {err}");
+            None
+        }
+    }
+}
+
 fn run_watch() -> ExitCode {
     let config_path = resolve_config_path();
     let config = load_from_path(&config_path);
-    let registry = build_default_registry(&config);
+    let bt_enabled = config.bluetooth.enabled;
+    let bt_push = Arc::new(BluetoothPushRegistry::new());
+    let registry = build_default_registry_with_bt_push(&config, Arc::clone(&bt_push));
     let handle = spawn_manager(
         HidBusScanner::new(),
         registry,
         config,
-        FileConfigBackend::new(config_path),
+        FileConfigBackend::with_bt_push(config_path, Arc::clone(&bt_push)),
         LiveDiagBackend,
     );
+
+    let hotplug_listener = start_device_notify_listener(handle.command_sender());
+    let bt_monitor = start_bluetooth_event_monitor(bt_enabled, bt_push, handle.command_sender());
 
     let cmd_tx = handle.command_sender();
     if let Err(err) = ctrlc::set_handler(move || {
@@ -76,6 +114,12 @@ fn run_watch() -> ExitCode {
         }
     }
 
+    if let Some(monitor) = bt_monitor {
+        monitor.stop();
+    }
+    if let Some(listener) = hotplug_listener {
+        listener.stop();
+    }
     handle.shutdown();
     println!("WireBatt --watch stopped.");
     ExitCode::SUCCESS
@@ -129,25 +173,19 @@ fn main() -> ExitCode {
 fn run_tray_mode() -> ExitCode {
     let config_path = resolve_config_path();
     let config = load_from_path(&config_path);
-    let registry = build_default_registry(&config);
+    let bt_enabled = config.bluetooth.enabled;
+    let bt_push = Arc::new(BluetoothPushRegistry::new());
+    let registry = build_default_registry_with_bt_push(&config, Arc::clone(&bt_push));
     let handle = spawn_manager(
         HidBusScanner::new(),
         registry,
         config.clone(),
-        FileConfigBackend::new(config_path.clone()),
+        FileConfigBackend::with_bt_push(config_path.clone(), Arc::clone(&bt_push)),
         LiveDiagBackend,
     );
 
-    let hotplug_tx = handle.command_sender();
-    let hotplug_listener = match DeviceNotifyListener::start(move || {
-        let _ = hotplug_tx.send(UiCommand::HotplugDetected);
-    }) {
-        Ok(listener) => Some(listener),
-        Err(err) => {
-            tracing::warn!("failed to start USB hotplug listener: {err}");
-            None
-        }
-    };
+    let hotplug_listener = start_device_notify_listener(handle.command_sender());
+    let bt_monitor = start_bluetooth_event_monitor(bt_enabled, bt_push, handle.command_sender());
 
     let callbacks = TrayCallbacks {
         on_low_battery: Box::new(|name, level| {
@@ -161,6 +199,9 @@ fn run_tray_mode() -> ExitCode {
     };
 
     let result = run_tray(&handle, config_path, config, callbacks);
+    if let Some(monitor) = bt_monitor {
+        monitor.stop();
+    }
     if let Some(listener) = hotplug_listener {
         listener.stop();
     }

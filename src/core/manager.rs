@@ -10,18 +10,31 @@ use crossbeam_channel::{after, select, unbounded, Receiver, Sender};
 use crate::config::{AppConfig, GeneralConfig, NotificationConfig};
 use crate::core::bus::{BusScanner, CachedBusScanner};
 use crate::core::model::{BatteryLevel, BatteryTier, DeviceError, DeviceSnapshot, PowerState};
-use crate::core::provider::{DeviceHandle, ProviderRegistry};
+use crate::core::provider::{DeviceHandle, ProviderRegistry, UpdateCapability};
 
 /// Duration of elevated 5-second polling after wake-up or USB hotplug.
 pub const FAST_POLL_WINDOW: Duration = Duration::from_secs(30);
+/// Multiplier applied to `poll_interval_secs` when idle (no online devices) or all online devices support push.
+pub const ADAPTIVE_FALLBACK_MULTIPLIER: u64 = 5;
+/// Maximum stretched fallback polling interval (seconds).
+pub const MAX_ADAPTIVE_FALLBACK_SECS: u64 = 600;
 
 /// Commands sent from the UI/CLI thread to the background manager thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
     RefreshNow,
     HotplugDetected,
+    SystemResumed,
+    BluetoothTopologyChanged,
+    BatteryPushUpdate {
+        device_id: String,
+        level: BatteryLevel,
+    },
     SetPollInterval(u64),
-    SetLowBatteryAlert { enabled: bool, threshold: u8 },
+    SetLowBatteryAlert {
+        enabled: bool,
+        threshold: u8,
+    },
     ReloadConfig,
     ExportDiag(PathBuf),
     Shutdown,
@@ -63,6 +76,7 @@ pub trait DiagBackend: Send {
 pub struct CachedDeviceState {
     pub snapshot: DeviceSnapshot,
     pub low_battery_notified: bool,
+    pub capability: UpdateCapability,
 }
 
 /// Alert descriptor produced by [`BatteryStateTracker`].
@@ -136,6 +150,7 @@ impl BatteryStateTracker {
                     CachedDeviceState {
                         snapshot: incoming,
                         low_battery_notified: prev.low_battery_notified,
+                        capability: prev.capability,
                     },
                 );
             } else {
@@ -146,6 +161,7 @@ impl BatteryStateTracker {
                     CachedDeviceState {
                         snapshot: incoming,
                         low_battery_notified: false,
+                        capability: UpdateCapability::PollRequired,
                     },
                 );
             }
@@ -161,11 +177,38 @@ impl BatteryStateTracker {
         incoming.last_updated = now;
         let mut entry = CachedDeviceState {
             snapshot: incoming,
-            low_battery_notified: prior.is_some_and(|p| p.low_battery_notified),
+            low_battery_notified: prior.as_ref().is_some_and(|p| p.low_battery_notified),
+            capability: prior.map_or(UpdateCapability::PollRequired, |p| p.capability),
         };
         let alert = evaluate_low_battery(&mut entry, notif);
         self.devices.insert(id, entry);
         alert
+    }
+
+    /// Applies an event-driven push battery update for an already-discovered device.
+    ///
+    /// Returns `(updated, alert)` where `updated == false` means the device is unknown yet
+    /// and the caller should trigger a discovery scan.
+    pub fn apply_push_battery_update(
+        &mut self,
+        id: &str,
+        level: BatteryLevel,
+        now: Instant,
+        notif: &NotificationConfig,
+    ) -> (bool, Option<LowBatteryAlert>) {
+        let Some(entry) = self.devices.get_mut(id) else {
+            return (false, None);
+        };
+        entry.snapshot.level = level;
+        if !matches!(
+            entry.snapshot.state,
+            PowerState::Charging | PowerState::Full
+        ) {
+            entry.snapshot.state = PowerState::Discharging;
+        }
+        entry.snapshot.last_updated = now;
+        let alert = evaluate_low_battery(entry, notif);
+        (true, alert)
     }
 
     /// Handles a failed poll (timeout/sleep keeps previous reading and marks `Sleeping`).
@@ -211,23 +254,53 @@ impl BatteryStateTracker {
         alerts
     }
 
-    /// Computes the active polling interval based on charging, wake, and hotplug state.
+    /// Updates whether `id` supports live event push or requires periodic polling.
+    pub fn set_device_capability(&mut self, id: &str, capability: UpdateCapability) {
+        if let Some(entry) = self.devices.get_mut(id) {
+            entry.capability = capability;
+        }
+    }
+
+    /// Returns `true` if `id` already has a non-offline cached snapshot.
+    pub fn has_online_snapshot(&self, id: &str) -> bool {
+        self.devices
+            .get(id)
+            .is_some_and(|c| c.snapshot.state != PowerState::Offline)
+    }
+
+    /// Computes the stretched fallback interval used when idle or when all online devices support push.
+    pub fn adaptive_fallback_interval(general: &GeneralConfig) -> Duration {
+        let base = general.poll_interval_secs.max(1);
+        let fallback = base
+            .saturating_mul(ADAPTIVE_FALLBACK_MULTIPLIER)
+            .min(MAX_ADAPTIVE_FALLBACK_SECS)
+            .max(base);
+        Duration::from_secs(fallback)
+    }
+
+    /// Computes the active polling interval based on charging, wake/hotplug, and push capabilities.
     pub fn current_poll_interval(&self, general: &GeneralConfig, now: Instant) -> Duration {
+        let base = general.poll_interval_secs.max(1);
         let any_charging = self
             .devices
             .values()
             .any(|c| c.snapshot.state == PowerState::Charging);
         let in_fast_window = self.fast_poll_until.is_some_and(|until| now < until);
 
-        let secs = if any_charging || in_fast_window {
-            general
-                .fast_poll_interval_secs
-                .min(general.poll_interval_secs)
-                .max(1)
+        if any_charging || in_fast_window {
+            let fast = general.fast_poll_interval_secs.min(base).max(1);
+            return Duration::from_secs(fast);
+        }
+
+        let any_poll_required_online = self.devices.values().any(|c| {
+            c.snapshot.state != PowerState::Offline
+                && c.capability == UpdateCapability::PollRequired
+        });
+        if any_poll_required_online {
+            Duration::from_secs(base)
         } else {
-            general.poll_interval_secs.max(1)
-        };
-        Duration::from_secs(secs)
+            Self::adaptive_fallback_interval(general)
+        }
     }
 
     /// Returns ordered device snapshots for UI rendering.
@@ -358,17 +431,20 @@ where
         let mut bus_scanner = CachedBusScanner::new(scanner);
         let mut config = initial_config.sanitized();
         let mut tracker = BatteryStateTracker::new();
-        let mut active_handles: HashMap<String, Box<dyn DeviceHandle>> = HashMap::new();
+        let mut active_handles: HashMap<String, ActiveHandle> = HashMap::new();
 
         let mut last_poll_at = Instant::now();
+        let mut last_full_discovery_at = last_poll_at;
         run_poll_cycle(
             &mut bus_scanner,
             &registry,
             &mut active_handles,
             &mut tracker,
+            &config.general,
             &config.notification,
             &event_tx,
-            true,
+            PollCycleMode::FullDiscovery,
+            &mut last_full_discovery_at,
         );
 
         let mut next_poll_at =
@@ -386,13 +462,24 @@ where
                                 &registry,
                                 &mut active_handles,
                                 &mut tracker,
+                                &config.general,
                                 &config.notification,
                                 &event_tx,
-                                true,
+                                PollCycleMode::FullDiscovery,
+                                &mut last_full_discovery_at,
                             );
                             next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
                         }
-                        Ok(UiCommand::HotplugDetected) => {
+                        Ok(
+                            cmd @ (UiCommand::HotplugDetected
+                            | UiCommand::SystemResumed
+                            | UiCommand::BluetoothTopologyChanged),
+                        ) => {
+                            if matches!(cmd, UiCommand::SystemResumed) {
+                                tracing::info!("system resume detected; refreshing devices");
+                            } else if matches!(cmd, UiCommand::BluetoothTopologyChanged) {
+                                tracing::debug!("bluetooth topology changed; refreshing devices");
+                            }
                             let now = Instant::now();
                             tracker.trigger_fast_poll_window(now);
                             active_handles.clear();
@@ -402,11 +489,50 @@ where
                                 &registry,
                                 &mut active_handles,
                                 &mut tracker,
+                                &config.general,
                                 &config.notification,
                                 &event_tx,
-                                true,
+                                PollCycleMode::FullDiscovery,
+                                &mut last_full_discovery_at,
                             );
-                            next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
+                            next_poll_at =
+                                last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
+                        }
+                        Ok(UiCommand::BatteryPushUpdate { device_id, level }) => {
+                            let now = Instant::now();
+                            let (updated, alert) = tracker.apply_push_battery_update(
+                                &device_id,
+                                level,
+                                now,
+                                &config.notification,
+                            );
+                            if updated {
+                                let _ = event_tx
+                                    .send(ManagerEvent::DevicesUpdated(tracker.snapshots()));
+                                if let Some(alert) = alert {
+                                    let _ = event_tx.send(ManagerEvent::LowBatteryTriggered {
+                                        device_id: alert.device_id,
+                                        device_name: alert.device_name,
+                                        level: alert.level,
+                                    });
+                                }
+                            } else {
+                                active_handles.clear();
+                                last_poll_at = now;
+                                run_poll_cycle(
+                                    &mut bus_scanner,
+                                    &registry,
+                                    &mut active_handles,
+                                    &mut tracker,
+                                    &config.general,
+                                    &config.notification,
+                                    &event_tx,
+                                    PollCycleMode::FullDiscovery,
+                                    &mut last_full_discovery_at,
+                                );
+                                next_poll_at = last_poll_at
+                                    + tracker.current_poll_interval(&config.general, last_poll_at);
+                            }
                         }
                         Ok(UiCommand::SetPollInterval(secs)) => {
                             config.general.poll_interval_secs = secs;
@@ -456,9 +582,11 @@ where
                                 &registry,
                                 &mut active_handles,
                                 &mut tracker,
+                                &config.general,
                                 &config.notification,
                                 &event_tx,
-                                true,
+                                PollCycleMode::FullDiscovery,
+                                &mut last_full_discovery_at,
                             );
                             next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
                         }
@@ -478,9 +606,11 @@ where
                         &registry,
                         &mut active_handles,
                         &mut tracker,
+                        &config.general,
                         &config.notification,
                         &event_tx,
-                        false,
+                        PollCycleMode::ScheduledTimer,
+                        &mut last_full_discovery_at,
                     );
                     next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
                 }
@@ -495,16 +625,40 @@ where
     }
 }
 
+struct ActiveHandle {
+    handle: Box<dyn DeviceHandle>,
+    event_driven_discovery: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollCycleMode {
+    FullDiscovery,
+    ScheduledTimer,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_poll_cycle<S: BusScanner>(
     bus_scanner: &mut CachedBusScanner<S>,
     registry: &ProviderRegistry,
-    active_handles: &mut HashMap<String, Box<dyn DeviceHandle>>,
+    active_handles: &mut HashMap<String, ActiveHandle>,
     tracker: &mut BatteryStateTracker,
+    general: &GeneralConfig,
     notif: &NotificationConfig,
     event_tx: &Sender<ManagerEvent>,
-    force_scan: bool,
+    mode: PollCycleMode,
+    last_full_discovery_at: &mut Instant,
 ) {
-    let snapshot_res = if force_scan {
+    let cycle_now = Instant::now();
+    let do_full_discovery = match mode {
+        PollCycleMode::FullDiscovery => true,
+        PollCycleMode::ScheduledTimer => {
+            active_handles.is_empty()
+                || cycle_now.duration_since(*last_full_discovery_at)
+                    >= BatteryStateTracker::adaptive_fallback_interval(general)
+        }
+    };
+
+    let snapshot_res = if mode == PollCycleMode::FullDiscovery {
         bus_scanner.snapshot_force()
     } else {
         bus_scanner.snapshot()
@@ -512,15 +666,25 @@ fn run_poll_cycle<S: BusScanner>(
 
     match snapshot_res {
         Ok(bus) => {
-            let discovered = registry.discover_all(bus);
+            let discovered = registry.discover_tagged(bus, do_full_discovery);
             let mut present_ids = HashSet::new();
-            for handle in discovered {
+            for (handle, event_driven) in discovered {
                 let id = handle.id().to_owned();
                 present_ids.insert(id.clone());
-                active_handles.entry(id).or_insert(handle);
+                active_handles.entry(id).or_insert(ActiveHandle {
+                    handle,
+                    event_driven_discovery: event_driven,
+                });
             }
-            active_handles.retain(|id, _| present_ids.contains(id));
-            tracker.prune_missing(&present_ids);
+            if do_full_discovery {
+                active_handles.retain(|id, _| present_ids.contains(id));
+                *last_full_discovery_at = cycle_now;
+            } else {
+                active_handles
+                    .retain(|id, active| present_ids.contains(id) || active.event_driven_discovery);
+            }
+            let tracked_ids: HashSet<String> = active_handles.keys().cloned().collect();
+            tracker.prune_missing(&tracked_ids);
         }
         Err(err) => {
             tracing::warn!("bus scan failed during poll cycle: {err}");
@@ -531,17 +695,24 @@ fn run_poll_cycle<S: BusScanner>(
     let now = Instant::now();
     let ids: Vec<String> = active_handles.keys().cloned().collect();
     for id in ids {
-        if let Some(handle) = active_handles.get_mut(&id) {
-            match handle.poll() {
-                Ok(snap) => {
-                    if let Some(alert) = tracker.apply_poll_success(snap, now, notif) {
-                        alerts.push(alert);
+        if let Some(active) = active_handles.get_mut(&id) {
+            let should_poll = do_full_discovery
+                || active.handle.update_capability() == UpdateCapability::PollRequired
+                || !tracker.has_online_snapshot(&id);
+            let cap = active.handle.update_capability();
+            if should_poll {
+                match active.handle.poll() {
+                    Ok(snap) => {
+                        if let Some(alert) = tracker.apply_poll_success(snap, now, notif) {
+                            alerts.push(alert);
+                        }
+                    }
+                    Err(err) => {
+                        tracker.apply_poll_error(&id, &err, now);
                     }
                 }
-                Err(err) => {
-                    tracker.apply_poll_error(&id, &err, now);
-                }
             }
+            tracker.set_device_capability(&id, cap);
         }
     }
 
@@ -867,6 +1038,327 @@ mod tests {
         assert!(saw_updated && saw_low);
         assert_eq!(saved.lock().expect("lock").len(), 1);
 
+        pct.store(55, Ordering::SeqCst);
+        handle
+            .send(UiCommand::SystemResumed)
+            .expect("system resumed");
+        let resumed_ev = handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resumed event");
+        assert!(matches!(
+            resumed_ev,
+            ManagerEvent::DevicesUpdated(v) if v[0].level == BatteryLevel::Percent(55)
+        ));
+
         handle.shutdown();
+    }
+
+    #[test]
+    fn battery_push_update_updates_snapshot_and_triggers_alert_without_scanning() {
+        let discover_calls = Arc::new(AtomicU8::new(0));
+        let poll_calls = Arc::new(AtomicU8::new(0));
+
+        struct CountingHandle {
+            poll_calls: Arc<AtomicU8>,
+        }
+        impl DeviceHandle for CountingHandle {
+            fn id(&self) -> &str {
+                "bt:aabbccddeeff"
+            }
+            fn display_name(&self) -> &str {
+                "BT Headset"
+            }
+            fn device_type(&self) -> DeviceType {
+                DeviceType::Headset
+            }
+            fn poll(&mut self) -> Result<DeviceSnapshot, DeviceError> {
+                self.poll_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DeviceSnapshot {
+                    id: "bt:aabbccddeeff".to_owned(),
+                    name: "BT Headset".to_owned(),
+                    device_type: DeviceType::Headset,
+                    connection: ConnectionType::Bluetooth,
+                    level: BatteryLevel::Percent(60),
+                    state: PowerState::Discharging,
+                    voltage_mv: None,
+                    last_updated: Instant::now(),
+                })
+            }
+        }
+
+        struct CountingProvider {
+            discover_calls: Arc<AtomicU8>,
+            poll_calls: Arc<AtomicU8>,
+        }
+        impl DeviceProvider for CountingProvider {
+            fn name(&self) -> &'static str {
+                "bt-counting"
+            }
+            fn discover(&self, _bus: &BusSnapshot) -> Vec<Box<dyn DeviceHandle>> {
+                self.discover_calls.fetch_add(1, Ordering::SeqCst);
+                vec![Box::new(CountingHandle {
+                    poll_calls: Arc::clone(&self.poll_calls),
+                })]
+            }
+        }
+
+        let mut registry = ProviderRegistry::new();
+        registry.register(Box::new(CountingProvider {
+            discover_calls: Arc::clone(&discover_calls),
+            poll_calls: Arc::clone(&poll_calls),
+        }));
+
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let handle = spawn_manager(
+            MockScanner,
+            registry,
+            AppConfig::default(),
+            MockConfigBackend { saved },
+            MockDiagBackend,
+        );
+
+        let _ = handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial snapshot");
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_calls.load(Ordering::SeqCst), 1);
+
+        handle
+            .send(UiCommand::BatteryPushUpdate {
+                device_id: "bt:aabbccddeeff".to_owned(),
+                level: BatteryLevel::Percent(15),
+            })
+            .expect("push update");
+
+        let mut saw_push_snap = false;
+        let mut saw_low_alert = false;
+        for _ in 0..2 {
+            let ev = handle
+                .events()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("push events");
+            match ev {
+                ManagerEvent::DevicesUpdated(v) if v[0].level == BatteryLevel::Percent(15) => {
+                    saw_push_snap = true;
+                }
+                ManagerEvent::LowBatteryTriggered {
+                    device_id,
+                    level: BatteryLevel::Percent(15),
+                    ..
+                } if device_id == "bt:aabbccddeeff" => {
+                    saw_low_alert = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_push_snap && saw_low_alert);
+        // Push update did NOT invoke discover() or poll()
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_calls.load(Ordering::SeqCst), 1);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn adaptive_fallback_stretches_interval_for_idle_and_all_push_online() {
+        let mut tracker = BatteryStateTracker::new();
+        let general = GeneralConfig::default(); // poll=60s, fast=5s
+        let notif = NotificationConfig::default();
+        let t0 = Instant::now();
+
+        // Empty tracker stretches 60s -> 300s
+        assert_eq!(
+            tracker.current_poll_interval(&general, t0),
+            Duration::from_secs(300)
+        );
+
+        // Hotplug/wake fast window overrides adaptive fallback back to 5s temporarily
+        tracker.trigger_fast_poll_window(t0);
+        assert_eq!(
+            tracker.current_poll_interval(&general, t0 + Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            tracker.current_poll_interval(&general, t0 + Duration::from_secs(40)),
+            Duration::from_secs(300)
+        );
+
+        // All-PushCapable online tracker stays stretched at 300s
+        tracker.apply_poll_success(
+            mk_snap("bt:1", BatteryLevel::Percent(80), PowerState::Discharging),
+            t0 + Duration::from_secs(40),
+            &notif,
+        );
+        tracker.set_device_capability("bt:1", UpdateCapability::PushCapable);
+        assert_eq!(
+            tracker.current_poll_interval(&general, t0 + Duration::from_secs(40)),
+            Duration::from_secs(300)
+        );
+
+        // Adding a PollRequired online device returns interval to normal 60s
+        tracker.apply_poll_success(
+            mk_snap("atk:1", BatteryLevel::Percent(80), PowerState::Discharging),
+            t0 + Duration::from_secs(40),
+            &notif,
+        );
+        assert_eq!(
+            tracker.current_poll_interval(&general, t0 + Duration::from_secs(40)),
+            Duration::from_secs(60)
+        );
+
+        // Offline PollRequired device does not prevent adaptive fallback stretching
+        tracker.apply_poll_error(
+            "atk:1",
+            &DeviceError::Disconnected,
+            t0 + Duration::from_secs(45),
+        );
+        assert_eq!(
+            tracker.current_poll_interval(&general, t0 + Duration::from_secs(45)),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn scheduled_timer_skips_event_driven_push_poll_and_retains_readonly_event_handles() {
+        struct HybridHandle {
+            id: &'static str,
+            cap: UpdateCapability,
+            poll_calls: Arc<AtomicU8>,
+        }
+        impl DeviceHandle for HybridHandle {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn display_name(&self) -> &str {
+                self.id
+            }
+            fn device_type(&self) -> DeviceType {
+                DeviceType::Mouse
+            }
+            fn poll(&mut self) -> Result<DeviceSnapshot, DeviceError> {
+                self.poll_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(mk_snap(
+                    self.id,
+                    BatteryLevel::Percent(75),
+                    PowerState::Discharging,
+                ))
+            }
+            fn update_capability(&self) -> UpdateCapability {
+                self.cap
+            }
+        }
+
+        struct HybridProvider {
+            name: &'static str,
+            event_driven: bool,
+            discover_calls: Arc<AtomicU8>,
+            handles: Vec<(&'static str, UpdateCapability, Arc<AtomicU8>)>,
+        }
+        impl DeviceProvider for HybridProvider {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn uses_event_driven_discovery(&self) -> bool {
+                self.event_driven
+            }
+            fn discover(&self, _bus: &BusSnapshot) -> Vec<Box<dyn DeviceHandle>> {
+                self.discover_calls.fetch_add(1, Ordering::SeqCst);
+                self.handles
+                    .iter()
+                    .map(|(id, cap, calls)| {
+                        Box::new(HybridHandle {
+                            id,
+                            cap: *cap,
+                            poll_calls: Arc::clone(calls),
+                        }) as Box<dyn DeviceHandle>
+                    })
+                    .collect()
+            }
+        }
+
+        let bt_discovers = Arc::new(AtomicU8::new(0));
+        let bt_push_polls = Arc::new(AtomicU8::new(0));
+        let ble_ro_polls = Arc::new(AtomicU8::new(0));
+        let hid_discovers = Arc::new(AtomicU8::new(0));
+        let hid_polls = Arc::new(AtomicU8::new(0));
+
+        let mut registry = ProviderRegistry::new();
+        registry.register(Box::new(HybridProvider {
+            name: "bt-watcher",
+            event_driven: true,
+            discover_calls: Arc::clone(&bt_discovers),
+            handles: vec![
+                (
+                    "bt:push",
+                    UpdateCapability::PushCapable,
+                    Arc::clone(&bt_push_polls),
+                ),
+                (
+                    "bt:readonly",
+                    UpdateCapability::PollRequired,
+                    Arc::clone(&ble_ro_polls),
+                ),
+            ],
+        }));
+        registry.register(Box::new(HybridProvider {
+            name: "hid-24g",
+            event_driven: false,
+            discover_calls: Arc::clone(&hid_discovers),
+            handles: vec![(
+                "atk:1",
+                UpdateCapability::PollRequired,
+                Arc::clone(&hid_polls),
+            )],
+        }));
+
+        let mut scanner = CachedBusScanner::new(MockScanner);
+        let mut handles = HashMap::new();
+        let mut tracker = BatteryStateTracker::new();
+        let general = GeneralConfig::default();
+        let notif = NotificationConfig::default();
+        let (tx, rx) = unbounded();
+        let mut last_full = Instant::now();
+
+        // 1. FullDiscovery discovers and polls all 3 handles
+        run_poll_cycle(
+            &mut scanner,
+            &registry,
+            &mut handles,
+            &mut tracker,
+            &general,
+            &notif,
+            &tx,
+            PollCycleMode::FullDiscovery,
+            &mut last_full,
+        );
+        assert_eq!(bt_discovers.load(Ordering::SeqCst), 1);
+        assert_eq!(hid_discovers.load(Ordering::SeqCst), 1);
+        assert_eq!(bt_push_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(ble_ro_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(hid_polls.load(Ordering::SeqCst), 1);
+        let _ = rx.try_recv().expect("full discovery event");
+
+        // 2. Intermediate ScheduledTimer tick: skips bt-watcher discover() & bt:push poll(),
+        // retains bt:readonly (event-driven provider) & polls atk:1 + bt:readonly!
+        run_poll_cycle(
+            &mut scanner,
+            &registry,
+            &mut handles,
+            &mut tracker,
+            &general,
+            &notif,
+            &tx,
+            PollCycleMode::ScheduledTimer,
+            &mut last_full,
+        );
+        assert_eq!(bt_discovers.load(Ordering::SeqCst), 1);
+        assert_eq!(hid_discovers.load(Ordering::SeqCst), 2);
+        assert_eq!(bt_push_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(ble_ro_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(hid_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(handles.len(), 3);
+        let _ = rx.try_recv().expect("scheduled timer event");
     }
 }

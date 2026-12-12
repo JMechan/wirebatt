@@ -5,6 +5,16 @@ use std::collections::HashSet;
 use crate::core::bus::BusSnapshot;
 use crate::core::model::{DeviceError, DeviceSnapshot, DeviceType};
 
+/// Describes whether a device relies on polling or supports live event push updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateCapability {
+    /// Device state must be polled periodically (2.4G HID, XInput, read-only BLE).
+    #[default]
+    PollRequired,
+    /// Device delivers live updates via WinRT watchers or BLE GATT `ValueChanged` Notify.
+    PushCapable,
+}
+
 /// Active polling handle for a single discovered peripheral.
 pub trait DeviceHandle: Send {
     /// Stable unique identifier (e.g. `"atk:373b:1216"`).
@@ -15,6 +25,10 @@ pub trait DeviceHandle: Send {
     fn device_type(&self) -> DeviceType;
     /// Queries current battery and power state from the device.
     fn poll(&mut self) -> Result<DeviceSnapshot, DeviceError>;
+    /// Reports whether this handle receives event-driven push updates.
+    fn update_capability(&self) -> UpdateCapability {
+        UpdateCapability::PollRequired
+    }
 }
 
 /// Protocol or brand driver that claims devices from a shared [`BusSnapshot`].
@@ -23,6 +37,11 @@ pub trait DeviceProvider: Send + Sync {
     fn name(&self) -> &'static str;
     /// Discovers matching devices using the shared bus snapshot.
     fn discover(&self, bus: &BusSnapshot) -> Vec<Box<dyn DeviceHandle>>;
+    /// Returns `true` when device arrival/removal is tracked by a live platform watcher,
+    /// allowing scheduled timer ticks between fallback intervals to skip re-scanning.
+    fn uses_event_driven_discovery(&self) -> bool {
+        false
+    }
 }
 
 /// Ordered registry of device providers with duplicate-ID suppression.
@@ -56,12 +75,29 @@ impl ProviderRegistry {
 
     /// Runs discovery across all registered providers and deduplicates by device ID.
     pub fn discover_all(&self, bus: &BusSnapshot) -> Vec<Box<dyn DeviceHandle>> {
+        self.discover_tagged(bus, true)
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect()
+    }
+
+    /// Runs discovery optionally skipping providers backed by live event watchers,
+    /// returning `(handle, provider_uses_event_driven_discovery)` pairs.
+    pub fn discover_tagged(
+        &self,
+        bus: &BusSnapshot,
+        include_event_driven: bool,
+    ) -> Vec<(Box<dyn DeviceHandle>, bool)> {
         let mut seen_ids = HashSet::new();
         let mut handles = Vec::new();
         for provider in &self.providers {
+            let event_driven = provider.uses_event_driven_discovery();
+            if !include_event_driven && event_driven {
+                continue;
+            }
             for handle in provider.discover(bus) {
                 if seen_ids.insert(handle.id().to_owned()) {
-                    handles.push(handle);
+                    handles.push((handle, event_driven));
                 }
             }
         }

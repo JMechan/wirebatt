@@ -9,21 +9,35 @@ pub mod protocols;
 pub mod ui;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::{load_from_path, save_atomic, AppConfig};
 use crate::core::manager::{ConfigBackend, DiagBackend};
 use crate::core::provider::ProviderRegistry;
-use crate::devices::build_default_registry;
+use crate::devices::{build_default_registry, build_default_registry_with_bt_push};
+use crate::platform::bluetooth_notify::BluetoothPushRegistry;
 
 /// File-backed [`ConfigBackend`] using atomic TOML persistence.
 pub struct FileConfigBackend {
     path: PathBuf,
+    bt_push: Option<Arc<BluetoothPushRegistry>>,
 }
 
 impl FileConfigBackend {
     /// Creates a [`FileConfigBackend`] bound to `path`.
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            bt_push: None,
+        }
+    }
+
+    /// Creates a [`FileConfigBackend`] that preserves a shared [`BluetoothPushRegistry`] across reloads.
+    pub fn with_bt_push(path: PathBuf, bt_push: Arc<BluetoothPushRegistry>) -> Self {
+        Self {
+            path,
+            bt_push: Some(bt_push),
+        }
     }
 }
 
@@ -37,7 +51,10 @@ impl ConfigBackend for FileConfigBackend {
     }
 
     fn rebuild_registry(&mut self, config: &AppConfig) -> Option<ProviderRegistry> {
-        Some(build_default_registry(config))
+        Some(match &self.bt_push {
+            Some(push) => build_default_registry_with_bt_push(config, Arc::clone(push)),
+            None => build_default_registry(config),
+        })
     }
 }
 
@@ -76,7 +93,7 @@ USAGE:
 
 OPTIONS:
     (none)               Start in Windows system tray mode
-    --diag               Run HID and XInput hardware diagnostics
+    --diag               Run HID, Bluetooth, and XInput hardware diagnostics
     -o, --out <PATH>     Write diagnostic report to <PATH> (requires --diag)
     --watch              Monitor connected devices continuously in the console
     -h, --help           Print help information

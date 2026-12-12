@@ -42,6 +42,7 @@ impl DeviceType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionType {
     Wireless24G,
+    BluetoothClassic,
     Bluetooth,
     Wired,
     Unknown,
@@ -52,6 +53,7 @@ impl ConnectionType {
     pub fn label(self) -> &'static str {
         match self {
             Self::Wireless24G => "2.4G",
+            Self::BluetoothClassic => "BT",
             Self::Bluetooth => "BLE",
             Self::Wired => "有线",
             Self::Unknown => "未知",
@@ -200,6 +202,7 @@ mod tests {
         assert_eq!(DeviceType::Other.icon_prefix(), "🔋");
 
         assert_eq!(ConnectionType::Wireless24G.label(), "2.4G");
+        assert_eq!(ConnectionType::BluetoothClassic.label(), "BT");
         assert_eq!(ConnectionType::Bluetooth.label(), "BLE");
         assert_eq!(ConnectionType::Wired.label(), "有线");
         assert_eq!(ConnectionType::Unknown.label(), "未知");

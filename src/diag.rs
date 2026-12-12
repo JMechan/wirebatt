@@ -1,4 +1,4 @@
-//! Hardware diagnostics tool (`wirebatt --diag`) for HID topology, ATK probes, and XInput.
+//! Hardware diagnostics tool (`wirebatt --diag`) for HID topology, ATK/GameSir/LeadJoy probes, Bluetooth, and XInput.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -7,6 +7,9 @@ use std::path::Path;
 use hidapi::HidApi;
 
 use crate::core::bus::{BusScanner, HidDeviceInfo};
+use crate::protocols::bluetooth::{
+    format_mac_colon, infer_device_type, scan_bluetooth_devices, BluetoothDeviceInfo,
+};
 use crate::protocols::hid_vendor::{
     format_hex, open_hid_by_path, HidBusScanner, HidTransport, DEFAULT_HID_TIMEOUT_MS,
 };
@@ -114,6 +117,7 @@ pub fn format_report(
     hid_devices: &[HidDeviceInfo],
     probes: &[AtkProbeOutcome],
     xinput_slots: &[XInputSlotInfo],
+    bluetooth_devices: &[BluetoothDeviceInfo],
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "=== WireBatt Hardware Diagnostic Report ===");
@@ -181,6 +185,38 @@ pub fn format_report(
                 slot.user_index,
                 slot.battery_type.label(),
                 slot.level.display_short()
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\n=== Bluetooth Devices (PnP + BLE GATT) ===");
+    if bluetooth_devices.is_empty() {
+        let _ = writeln!(out, "(No Bluetooth peripherals found)");
+    } else {
+        for dev in bluetooth_devices {
+            let batt = match (dev.battery_percent, dev.battery_source) {
+                (Some(pct), Some(src)) => format!("{pct}% [{}]", src.label()),
+                (Some(pct), None) => format!("{pct}%"),
+                (None, _) => "-".to_owned(),
+            };
+            let cod = dev
+                .class_of_device
+                .map_or_else(|| "-".to_owned(), |c| format!("0x{c:06X}"));
+            let app = dev
+                .ble_appearance
+                .map_or_else(|| "-".to_owned(), |a| format!("0x{a:04X}"));
+            let inferred = infer_device_type(dev.class_of_device, dev.ble_appearance, &dev.name);
+            let _ = writeln!(
+                out,
+                "[{}] {} | Transport={} | Connected={} | Battery={} | Type={} | CoD={} | Appearance={}",
+                format_mac_colon(&dev.mac),
+                dev.name,
+                dev.transport.label(),
+                dev.connected,
+                batt,
+                inferred.label(),
+                cod,
+                app
             );
         }
     }
@@ -443,7 +479,8 @@ pub fn run_diagnostics() -> String {
     }
 
     let xinput_slots = scan_xinput_slots();
-    format_report(&hid_devices, &probes, &xinput_slots)
+    let bluetooth_devices = scan_bluetooth_devices();
+    format_report(&hid_devices, &probes, &xinput_slots, &bluetooth_devices)
 }
 
 /// Writes the diagnostic report to `path`, creating parent directories if needed.
@@ -457,6 +494,7 @@ pub fn write_report(path: &Path, report: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::core::model::{BatteryLevel, BatteryTier};
+    use crate::protocols::bluetooth::{BluetoothBatterySource, BluetoothTransportKind};
     use crate::protocols::xinput::XInputBatteryType;
 
     use super::*;
@@ -527,12 +565,25 @@ mod tests {
             battery_type: XInputBatteryType::Nimh,
             level: BatteryLevel::Tier(BatteryTier::Medium),
         }];
+        let bluetooth_devices = vec![BluetoothDeviceInfo {
+            mac: "aabbccddeeff".to_owned(),
+            name: "Sony WH-1000XM5".to_owned(),
+            transport: BluetoothTransportKind::Classic,
+            connected: true,
+            battery_percent: Some(85),
+            battery_source: Some(BluetoothBatterySource::Pnp),
+            class_of_device: Some(0x240404),
+            ble_appearance: None,
+            ble_device_id: None,
+        }];
 
-        let report = format_report(&devices, &probes, &slots);
+        let report = format_report(&devices, &probes, &slots, &bluetooth_devices);
         assert!(report.contains("VID=0x373B PID=0x1216"));
         assert!(report.contains("SUSPECT: ATK + Vendor HID"));
         assert!(report.contains("86% | charging=false"));
         assert!(report.contains("Slot 0: Type=NiMH | Level=中"));
+        assert!(report.contains("[AA:BB:CC:DD:EE:FF] Sony WH-1000XM5"));
+        assert!(report.contains("Battery=85% [PnP]"));
 
         let out_path =
             std::env::temp_dir().join(format!("wirebatt_diag_test_{}.txt", std::process::id()));

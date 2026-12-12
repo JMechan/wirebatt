@@ -12,6 +12,16 @@ low_battery_threshold = 20
 # 恢复回差（百分比），电量回升超过 threshold + hysteresis 后才允许再次提醒
 hysteresis_percent = 5
 
+[bluetooth]
+# 是否开启标准蓝牙（经典蓝牙 PnP + BLE GATT 0x180F）电量监控
+enabled = true
+# 忽略列表：支持 MAC 地址（带或不带冒号）、bt:<mac> 或设备名称子串
+ignored_devices = ["00:11:22:33:44:55"]
+
+# 手动覆盖蓝牙设备图标类型（mouse / gamepad / keyboard / headset / other）
+[bluetooth.device_types]
+"aa:bb:cc:dd:ee:ff" = "headset"
+
 # 自定义设备别名（按稳定 ID 或 VID:PID 匹配）
 [aliases]
 "1234:5678" = "My Wireless Mouse"

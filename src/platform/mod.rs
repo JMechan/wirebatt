@@ -1,6 +1,7 @@
-//! Windows platform integrations (console attach, USB hotplug events, notifications, autostart).
+//! Windows platform integrations (console attach, USB/power/BT events, notifications, autostart).
 
 pub mod autostart;
+pub mod bluetooth_notify;
 pub mod device_notify;
 pub mod toast;
 

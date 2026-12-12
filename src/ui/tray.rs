@@ -9,13 +9,13 @@ use tray_icon::menu::{
 use tray_icon::{Icon, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage, SetTimer, TranslateMessage, MSG,
-    WM_TIMER,
+    WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::config::{save_atomic, AppConfig};
 use crate::core::manager::{ManagerEvent, ManagerHandle, UiCommand};
 use crate::core::model::{BatteryLevel, DeviceSnapshot, PowerState};
-use crate::ui::icon::{render_battery_icon_rgba, select_icon_tone};
+use crate::ui::icon::{detect_taskbar_theme, render_tray_icon_rgba, select_icon_state};
 
 /// Preset polling intervals exposed in the tray submenu (seconds).
 pub const POLL_PRESETS: [u64; 5] = [15, 30, 60, 120, 300];
@@ -222,8 +222,9 @@ fn build_tray_menu(
 }
 
 fn build_tray_icon(devices: &[DeviceSnapshot], low_threshold: u8) -> Result<Icon, String> {
-    let (tone, pct) = select_icon_tone(devices, low_threshold);
-    let (rgba, w, h) = render_battery_icon_rgba(tone, pct);
+    let state = select_icon_state(devices, low_threshold);
+    let theme = detect_taskbar_theme();
+    let (rgba, w, h) = render_tray_icon_rgba(state, theme);
     Icon::from_rgba(rgba, w, h).map_err(|e| format!("failed to build tray RGBA icon: {e}"))
 }
 
@@ -278,7 +279,9 @@ pub fn run_tray(
             DispatchMessageW(&msg);
         }
 
+        let is_setting_change = msg.message == WM_SETTINGCHANGE;
         if msg.message != WM_TIMER
+            && !is_setting_change
             && handle.events().is_empty()
             && menu_rx.is_empty()
             && tray_rx.is_empty()
@@ -287,7 +290,7 @@ pub fn run_tray(
         }
 
         let mut needs_menu_refresh = false;
-        let mut needs_icon_refresh = false;
+        let mut needs_icon_refresh = is_setting_change;
 
         while let Ok(event) = handle.events().try_recv() {
             match event {

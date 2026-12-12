@@ -42,8 +42,100 @@ pub enum ConfigError {
 pub struct AppConfig {
     pub general: GeneralConfig,
     pub notification: NotificationConfig,
+    pub bluetooth: BluetoothConfig,
     pub aliases: BTreeMap<String, String>,
     pub custom_devices: Vec<CustomDeviceConfig>,
+}
+
+/// Standard Bluetooth (Classic PnP + BLE GATT) monitoring settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BluetoothConfig {
+    pub enabled: bool,
+    pub ignored_devices: Vec<String>,
+    pub device_types: BTreeMap<String, String>,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ignored_devices: Vec::new(),
+            device_types: BTreeMap::new(),
+        }
+    }
+}
+
+impl BluetoothConfig {
+    /// Returns whether a Bluetooth device should be excluded based on `ignored_devices`.
+    ///
+    /// Matches case-insensitively against exact `device_id`, normalized 12-hex MAC
+    /// (ignoring `:` / `-`), or substring match against `name`.
+    pub fn is_ignored(&self, device_id: &str, mac: &str, name: &str) -> bool {
+        let mac_norm = normalize_mac_key(mac);
+        let name_lower = name.trim().to_ascii_lowercase();
+        self.ignored_devices.iter().any(|entry| {
+            let raw = entry.trim();
+            if raw.is_empty() {
+                return false;
+            }
+            if raw.eq_ignore_ascii_case(device_id) {
+                return true;
+            }
+            let entry_mac = normalize_mac_key(raw);
+            if entry_mac.len() == 12 && entry_mac == mac_norm {
+                return true;
+            }
+            let entry_lower = raw.to_ascii_lowercase();
+            !name_lower.is_empty() && name_lower.contains(&entry_lower)
+        })
+    }
+
+    /// Resolves an optional user-configured [`DeviceType`] override for a Bluetooth device.
+    ///
+    /// Checks `device_id`, normalized MAC (with or without separators), then case-insensitive name.
+    pub fn resolve_device_type(
+        &self,
+        device_id: &str,
+        mac: &str,
+        name: &str,
+    ) -> Option<DeviceType> {
+        let mac_norm = normalize_mac_key(mac);
+        let name_trimmed = name.trim();
+
+        for (key, value) in &self.device_types {
+            let k = key.trim();
+            if k.eq_ignore_ascii_case(device_id) {
+                return Some(parse_device_type_str(value));
+            }
+            let key_mac = normalize_mac_key(k);
+            if key_mac.len() == 12 && key_mac == mac_norm {
+                return Some(parse_device_type_str(value));
+            }
+            if !name_trimmed.is_empty() && k.eq_ignore_ascii_case(name_trimmed) {
+                return Some(parse_device_type_str(value));
+            }
+        }
+        None
+    }
+}
+
+fn normalize_mac_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Parses a human-readable device type string into [`DeviceType`].
+pub fn parse_device_type_str(raw: &str) -> DeviceType {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mouse" => DeviceType::Mouse,
+        "gamepad" | "controller" => DeviceType::Gamepad,
+        "keyboard" => DeviceType::Keyboard,
+        "headset" | "headphones" | "earbuds" | "speaker" => DeviceType::Headset,
+        _ => DeviceType::Other,
+    }
 }
 
 /// Polling cadence settings.
@@ -99,13 +191,7 @@ pub struct CustomDeviceConfig {
 impl CustomDeviceConfig {
     /// Parses `device_type` string into [`DeviceType`].
     pub fn parse_device_type(&self) -> DeviceType {
-        match self.device_type.trim().to_ascii_lowercase().as_str() {
-            "mouse" => DeviceType::Mouse,
-            "gamepad" | "controller" => DeviceType::Gamepad,
-            "keyboard" => DeviceType::Keyboard,
-            "headset" | "headphones" => DeviceType::Headset,
-            _ => DeviceType::Other,
-        }
+        parse_device_type_str(&self.device_type)
     }
 }
 
@@ -256,6 +342,18 @@ mod tests {
         assert_eq!(cfg.custom_devices[0].vid, 0x1234);
         assert_eq!(cfg.custom_devices[0].pid, 0x5678);
         assert_eq!(cfg.custom_devices[0].parse_device_type(), DeviceType::Mouse);
+        assert!(cfg.bluetooth.enabled);
+        assert_eq!(
+            cfg.bluetooth.ignored_devices,
+            vec!["00:11:22:33:44:55".to_owned()]
+        );
+        assert_eq!(
+            cfg.bluetooth
+                .device_types
+                .get("aa:bb:cc:dd:ee:ff")
+                .map(String::as_str),
+            Some("headset")
+        );
     }
 
     #[test]
@@ -293,6 +391,7 @@ mod tests {
                 low_battery_threshold: 120,
                 hysteresis_percent: 80,
             },
+            bluetooth: BluetoothConfig::default(),
             aliases: BTreeMap::new(),
             custom_devices: Vec::new(),
         }
@@ -354,6 +453,55 @@ mod tests {
         );
         assert_eq!(
             cfg.resolve_alias("unknown", Some(0x1111), Some(0x2222)),
+            None
+        );
+    }
+
+    #[test]
+    fn bluetooth_config_ignores_and_overrides_device_types() {
+        let toml_str = r#"
+[bluetooth]
+enabled = false
+ignored_devices = ["AA:BB:CC:DD:EE:FF", "bt:112233445566", "My Speaker"]
+
+[bluetooth.device_types]
+"99:88:77:66:55:44" = "headset"
+"bt:1234567890ab" = "keyboard"
+"WH-1000XM5" = "headphones"
+"#;
+        let cfg = parse_toml_str(toml_str).expect("parse bluetooth config");
+        assert!(!cfg.bluetooth.enabled);
+        assert!(cfg
+            .bluetooth
+            .is_ignored("bt:aabbccddeeff", "aabbccddeeff", "Other"));
+        assert!(cfg
+            .bluetooth
+            .is_ignored("bt:112233445566", "112233445566", "Mouse"));
+        assert!(cfg
+            .bluetooth
+            .is_ignored("bt:000000000001", "000000000001", "My Speaker Mini"));
+        assert!(!cfg
+            .bluetooth
+            .is_ignored("bt:000000000002", "000000000002", "Keychron K3"));
+
+        assert_eq!(
+            cfg.bluetooth
+                .resolve_device_type("bt:998877665544", "998877665544", "Buds"),
+            Some(DeviceType::Headset)
+        );
+        assert_eq!(
+            cfg.bluetooth
+                .resolve_device_type("bt:1234567890ab", "1234567890ab", "Board"),
+            Some(DeviceType::Keyboard)
+        );
+        assert_eq!(
+            cfg.bluetooth
+                .resolve_device_type("bt:abcdefabcdef", "abcdefabcdef", "WH-1000XM5"),
+            Some(DeviceType::Headset)
+        );
+        assert_eq!(
+            cfg.bluetooth
+                .resolve_device_type("bt:ffffffffffff", "ffffffffffff", "Unknown"),
             None
         );
     }
