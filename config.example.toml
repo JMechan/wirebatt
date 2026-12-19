@@ -24,13 +24,12 @@ ignored_devices = ["00:11:22:33:44:55"]
 
 # 自定义设备别名（按稳定 ID 或 VID:PID 匹配）
 [aliases]
-"1234:5678" = "My Wireless Mouse"
+"373b:1216" = "ATK 蜻蜓 A9 Plus"
 
 # 外部设备注册表：复用已有协议，无需改代码
-# 支持协议示例：compx_nordic52 / compx_nordic54 / leadjoy_zhiwan
 [[custom_devices]]
-name = "Example Wireless Mouse"
+name = "ATK X1 Pro"
 device_type = "mouse"
 protocol = "compx_nordic52"
-vid = 0x1234
-pid = 0x5678
+vid = 0x373B
+pid = 0x101A

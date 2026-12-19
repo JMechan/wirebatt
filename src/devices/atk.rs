@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use hidapi::HidApi;
-
 use crate::config::{AppConfig, CustomDeviceConfig};
 use crate::core::bus::{BusSnapshot, HidDeviceInfo};
 use crate::core::model::{
@@ -14,7 +12,9 @@ use crate::core::model::{
 use crate::core::provider::{DeviceHandle, DeviceProvider};
 use crate::protocols::compx_nordic52::{self, AtkBatteryReading};
 use crate::protocols::compx_nordic54;
-use crate::protocols::hid_vendor::{open_hid_by_path, HidTransport, DEFAULT_HID_TIMEOUT_MS};
+use crate::protocols::hid_vendor::{
+    open_hid_transport_by_path, HidTransport, DEFAULT_HID_TIMEOUT_MS,
+};
 
 /// Known Vendor IDs for ATK / VGN 2.4G receivers.
 pub const ATK_VIDS: [u16; 2] = [0x373B, 0x3554];
@@ -39,12 +39,10 @@ struct AtkDeviceSpec {
     usage: u16,
 }
 
-/// Creates the production [`TransportFactory`] backed by `hidapi`.
+/// Creates the production [`TransportFactory`] backed by the shared `hidapi` context.
 pub fn real_hid_factory() -> TransportFactory {
     Arc::new(|path: &str| {
-        let api = HidApi::new()
-            .map_err(|e| DeviceError::Io(format!("failed to initialize HidApi: {e}")))?;
-        let transport = open_hid_by_path(&api, path)?;
+        let transport = open_hid_transport_by_path(path)?;
         Ok(Box::new(transport) as Box<dyn HidTransport>)
     })
 }

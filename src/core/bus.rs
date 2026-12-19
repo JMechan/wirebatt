@@ -133,6 +133,11 @@ impl<S: BusScanner> CachedBusScanner<S> {
         self.cached = None;
         self.snapshot()
     }
+
+    /// Drops any cached snapshot to release enumerated HID metadata memory immediately.
+    pub fn clear(&mut self) {
+        self.cached = None;
+    }
 }
 
 #[cfg(test)]
@@ -214,5 +219,10 @@ mod tests {
             Ok(1)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Clear releases cache so next lookup rescans even within TTL
+        cached.clear();
+        assert_eq!(cached.snapshot_at(t2).map(|s| s.hid_devices().len()), Ok(1));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

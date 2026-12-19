@@ -2,20 +2,25 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage, SetTimer, TranslateMessage, MSG,
-    WM_SETTINGCHANGE, WM_TIMER,
+    DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+    WM_SETTINGCHANGE,
 };
 
 use crate::config::{save_atomic, AppConfig};
-use crate::core::manager::{ManagerEvent, ManagerHandle, UiCommand};
+use crate::core::manager::{snapshots_display_equal, ManagerEvent, ManagerHandle, UiCommand};
 use crate::core::model::{BatteryLevel, DeviceSnapshot, PowerState};
-use crate::ui::icon::{detect_taskbar_theme, render_tray_icon_rgba, select_icon_state};
+use crate::platform::Win32WakeEvent;
+use crate::ui::icon::{
+    detect_taskbar_theme, render_tray_icon_rgba, select_icon_state, TaskbarTheme, TrayIconState,
+};
 
 /// Preset polling intervals exposed in the tray submenu (seconds).
 pub const POLL_PRESETS: [u64; 5] = [15, 30, 60, 120, 300];
@@ -40,7 +45,7 @@ impl Default for TrayCallbacks {
     fn default() -> Self {
         Self {
             on_low_battery: Box::new(|name, level| {
-                tracing::info!("low battery: {name} -> {}", level.display_short());
+                crate::log_info!("low battery: {name} -> {}", level.display_short());
             }),
             is_autostart: Box::new(|| false),
             on_toggle_autostart: Box::new(Ok),
@@ -221,9 +226,7 @@ fn build_tray_menu(
     ))
 }
 
-fn build_tray_icon(devices: &[DeviceSnapshot], low_threshold: u8) -> Result<Icon, String> {
-    let state = select_icon_state(devices, low_threshold);
-    let theme = detect_taskbar_theme();
+fn build_tray_icon(state: TrayIconState, theme: TaskbarTheme) -> Result<Icon, String> {
     let (rgba, w, h) = render_tray_icon_rgba(state, theme);
     Icon::from_rgba(rgba, w, h).map_err(|e| format!("failed to build tray RGBA icon: {e}"))
 }
@@ -231,73 +234,90 @@ fn build_tray_icon(devices: &[DeviceSnapshot], low_threshold: u8) -> Result<Icon
 fn open_config_in_editor(config_path: &Path, config: &AppConfig) {
     if !config_path.exists() {
         if let Err(err) = save_atomic(config_path, config) {
-            tracing::warn!("failed to initialize config file before opening: {err}");
+            crate::log_warn!("failed to initialize config file before opening: {err}");
             return;
         }
     }
     if let Err(err) = Command::new("notepad.exe").arg(config_path).spawn() {
-        tracing::warn!(
+        crate::log_warn!(
             "failed to launch notepad for {}: {err}",
             config_path.display()
         );
     }
 }
 
-/// Runs the native Windows tray icon and message loop until the user quits.
+/// Runs the native Windows tray icon and event-driven message loop until the user quits.
 pub fn run_tray(
     handle: &ManagerHandle,
     config_path: PathBuf,
     initial_config: AppConfig,
     mut callbacks: TrayCallbacks,
+    wake_event: Arc<Win32WakeEvent>,
 ) -> Result<(), String> {
     let mut devices: Vec<DeviceSnapshot> = Vec::new();
     let mut config = initial_config;
     let mut autostart_enabled = (callbacks.is_autostart)();
 
     let (initial_menu, mut menu_ids) = build_tray_menu(&devices, &config, autostart_enabled)?;
-    let initial_icon = build_tray_icon(&devices, config.notification.low_battery_threshold)?;
+    let initial_icon_state = select_icon_state(&devices, config.notification.low_battery_threshold);
+    let initial_theme = detect_taskbar_theme();
+    let initial_icon = build_tray_icon(initial_icon_state, initial_theme)?;
+    let initial_tooltip = format_tooltip(&devices);
 
     let tray_icon = TrayIconBuilder::new()
         .with_icon(initial_icon)
-        .with_tooltip(format_tooltip(&devices))
+        .with_tooltip(&initial_tooltip)
         .with_menu(Box::new(initial_menu))
         .with_menu_on_left_click(true)
         .build()
         .map_err(|e| format!("failed to create tray icon: {e}"))?;
 
+    let mut last_icon_key: Option<(TrayIconState, TaskbarTheme)> =
+        Some((initial_icon_state, initial_theme));
+    let mut last_tooltip = initial_tooltip;
+    let mut initial_update_seen = false;
+
     let menu_rx = MenuEvent::receiver();
     let tray_rx = TrayIconEvent::receiver();
 
-    // SAFETY: Standard thread-local Win32 timer to wake GetMessageW every 100ms for channel polling.
-    let timer_id = unsafe { SetTimer(None, 0, 100, None) };
-
     let mut msg = MSG::default();
-    // SAFETY: Standard Win32 message pump on the tray UI thread.
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    loop {
+        let mut got_quit = false;
+        let mut is_setting_change = false;
+        // SAFETY: Standard Win32 message draining on the tray UI thread.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                got_quit = true;
+                break;
+            }
+            if msg.message == WM_SETTINGCHANGE {
+                is_setting_change = true;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
-
-        let is_setting_change = msg.message == WM_SETTINGCHANGE;
-        if msg.message != WM_TIMER
-            && !is_setting_change
-            && handle.events().is_empty()
-            && menu_rx.is_empty()
-            && tray_rx.is_empty()
-        {
-            continue;
+        if got_quit {
+            break;
         }
 
         let mut needs_menu_refresh = false;
         let mut needs_icon_refresh = is_setting_change;
+        let mut should_trim = false;
 
         while let Ok(event) = handle.events().try_recv() {
             match event {
                 ManagerEvent::DevicesUpdated(updated) => {
-                    devices = updated;
-                    needs_menu_refresh = true;
-                    needs_icon_refresh = true;
+                    if !initial_update_seen {
+                        initial_update_seen = true;
+                        should_trim = true;
+                    }
+                    if !snapshots_display_equal(&devices, &updated) {
+                        devices = updated;
+                        needs_menu_refresh = true;
+                        needs_icon_refresh = true;
+                    }
                 }
                 ManagerEvent::ConfigSaved(saved) => {
                     config = saved;
@@ -310,8 +330,10 @@ pub fn run_tray(
                     (callbacks.on_low_battery)(&device_name, level);
                 }
                 ManagerEvent::DiagExported(res) => match res {
-                    Ok(path) => tracing::info!("diagnostic report exported to {}", path.display()),
-                    Err(err) => tracing::warn!("diagnostic export failed: {err}"),
+                    Ok(path) => {
+                        crate::log_info!("diagnostic report exported to {}", path.display())
+                    }
+                    Err(err) => crate::log_warn!("diagnostic export failed: {err}"),
                 },
             }
         }
@@ -344,7 +366,7 @@ pub fn run_tray(
                         autostart_enabled = next_state;
                         needs_menu_refresh = true;
                     }
-                    Err(err) => tracing::warn!("failed to toggle autostart: {err}"),
+                    Err(err) => crate::log_warn!("failed to toggle autostart: {err}"),
                 }
             } else if let Some((secs, _)) = menu_ids.poll_items.iter().find(|(_, pid)| *pid == id) {
                 let _ = handle.send(UiCommand::SetPollInterval(*secs));
@@ -379,26 +401,39 @@ pub fn run_tray(
                     tray_icon.set_menu(Some(Box::new(new_menu)));
                     menu_ids = new_ids;
                 }
-                Err(err) => tracing::warn!("failed to rebuild tray menu: {err}"),
+                Err(err) => crate::log_warn!("failed to rebuild tray menu: {err}"),
             }
         }
 
         if needs_icon_refresh {
-            if let Ok(icon) = build_tray_icon(&devices, config.notification.low_battery_threshold) {
-                if let Err(err) = tray_icon.set_icon(Some(icon)) {
-                    tracing::warn!("failed to update tray icon: {err}");
+            let next_state = select_icon_state(&devices, config.notification.low_battery_threshold);
+            let next_theme = detect_taskbar_theme();
+            let next_key = (next_state, next_theme);
+            if last_icon_key != Some(next_key) {
+                if let Ok(icon) = build_tray_icon(next_state, next_theme) {
+                    if let Err(err) = tray_icon.set_icon(Some(icon)) {
+                        crate::log_warn!("failed to update tray icon: {err}");
+                    } else {
+                        last_icon_key = Some(next_key);
+                    }
                 }
             }
-            if let Err(err) = tray_icon.set_tooltip(Some(format_tooltip(&devices))) {
-                tracing::warn!("failed to update tray tooltip: {err}");
+            let next_tooltip = format_tooltip(&devices);
+            if next_tooltip != last_tooltip {
+                if let Err(err) = tray_icon.set_tooltip(Some(&next_tooltip)) {
+                    crate::log_warn!("failed to update tray tooltip: {err}");
+                } else {
+                    last_tooltip = next_tooltip;
+                }
             }
         }
-    }
 
-    if timer_id != 0 {
-        // SAFETY: Matches thread-local timer created above.
-        unsafe {
-            let _ = KillTimer(None, timer_id);
+        if should_trim || needs_menu_refresh || needs_icon_refresh {
+            crate::platform::trim_working_set_throttled(Duration::from_secs(30));
+        }
+
+        if handle.events().is_empty() && menu_rx.is_empty() && tray_rx.is_empty() {
+            wake_event.wait_for_message_or_signal()?;
         }
     }
 

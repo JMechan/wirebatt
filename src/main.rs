@@ -4,9 +4,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
-use tracing_subscriber::EnvFilter;
 use wirebatt::config::{load_from_path, resolve_config_path};
-use wirebatt::core::manager::{spawn_manager, ManagerEvent, UiCommand};
+use wirebatt::core::manager::{spawn_manager, spawn_manager_with_wake, ManagerEvent, UiCommand};
 use wirebatt::core::model::format_watch_line;
 use wirebatt::devices::build_default_registry_with_bt_push;
 use wirebatt::platform;
@@ -16,12 +15,8 @@ use wirebatt::protocols::hid_vendor::HidBusScanner;
 use wirebatt::ui::tray::{run_tray, TrayCallbacks};
 use wirebatt::{diag, parse_args, usage_text, CliMode, FileConfigBackend, LiveDiagBackend};
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
+fn init_logging() {
+    wirebatt::logging::init_from_env();
 }
 
 fn start_device_notify_listener(cmd_tx: Sender<UiCommand>) -> Option<DeviceNotifyListener> {
@@ -34,7 +29,7 @@ fn start_device_notify_listener(cmd_tx: Sender<UiCommand>) -> Option<DeviceNotif
     }) {
         Ok(listener) => Some(listener),
         Err(err) => {
-            tracing::warn!("failed to start USB/power event listener: {err}");
+            wirebatt::log_warn!("failed to start USB/power event listener: {err}");
             None
         }
     }
@@ -48,7 +43,7 @@ fn start_bluetooth_event_monitor(
     match BluetoothEventMonitor::start(enabled, bt_push, cmd_tx) {
         Ok(monitor) => Some(monitor),
         Err(err) => {
-            tracing::warn!("failed to start Bluetooth event monitor: {err}");
+            wirebatt::log_warn!("failed to start Bluetooth event monitor: {err}");
             None
         }
     }
@@ -72,10 +67,10 @@ fn run_watch() -> ExitCode {
     let bt_monitor = start_bluetooth_event_monitor(bt_enabled, bt_push, handle.command_sender());
 
     let cmd_tx = handle.command_sender();
-    if let Err(err) = ctrlc::set_handler(move || {
+    if let Err(err) = platform::install_ctrlc_handler(move || {
         let _ = cmd_tx.send(UiCommand::Shutdown);
     }) {
-        tracing::warn!("failed to install Ctrl-C handler: {err}");
+        wirebatt::log_warn!("failed to install Ctrl-C handler: {err}");
     }
 
     println!("WireBatt --watch started. Press Ctrl+C to exit.");
@@ -131,7 +126,7 @@ fn main() -> ExitCode {
         platform::attach_parent_console();
     }
 
-    init_tracing();
+    init_logging();
 
     let mode = match parse_args(raw_args) {
         Ok(mode) => mode,
@@ -176,12 +171,21 @@ fn run_tray_mode() -> ExitCode {
     let bt_enabled = config.bluetooth.enabled;
     let bt_push = Arc::new(BluetoothPushRegistry::new());
     let registry = build_default_registry_with_bt_push(&config, Arc::clone(&bt_push));
-    let handle = spawn_manager(
+    let wake_event = match platform::Win32WakeEvent::new() {
+        Ok(ev) => Arc::new(ev),
+        Err(err) => {
+            wirebatt::log_error!("failed to create tray wake event: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let wake_cb_ev = Arc::clone(&wake_event);
+    let handle = spawn_manager_with_wake(
         HidBusScanner::new(),
         registry,
         config.clone(),
         FileConfigBackend::with_bt_push(config_path.clone(), Arc::clone(&bt_push)),
         LiveDiagBackend,
+        Some(Arc::new(move || wake_cb_ev.signal())),
     );
 
     let hotplug_listener = start_device_notify_listener(handle.command_sender());
@@ -198,7 +202,7 @@ fn run_tray_mode() -> ExitCode {
         }),
     };
 
-    let result = run_tray(&handle, config_path, config, callbacks);
+    let result = run_tray(&handle, config_path, config, callbacks, wake_event);
     if let Some(monitor) = bt_monitor {
         monitor.stop();
     }
@@ -208,7 +212,7 @@ fn run_tray_mode() -> ExitCode {
     handle.shutdown();
 
     if let Err(err) = result {
-        tracing::error!("tray loop exited with error: {err}");
+        wirebatt::log_error!("tray loop exited with error: {err}");
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS

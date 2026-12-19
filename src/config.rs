@@ -334,13 +334,13 @@ mod tests {
         assert_eq!(cfg.notification.low_battery_threshold, 20);
         assert_eq!(cfg.notification.hysteresis_percent, 5);
         assert_eq!(
-            cfg.aliases.get("1234:5678").map(String::as_str),
-            Some("My Wireless Mouse")
+            cfg.aliases.get("373b:1216").map(String::as_str),
+            Some("ATK 蜻蜓 A9 Plus")
         );
         assert_eq!(cfg.custom_devices.len(), 1);
-        assert_eq!(cfg.custom_devices[0].name, "Example Wireless Mouse");
-        assert_eq!(cfg.custom_devices[0].vid, 0x1234);
-        assert_eq!(cfg.custom_devices[0].pid, 0x5678);
+        assert_eq!(cfg.custom_devices[0].name, "ATK X1 Pro");
+        assert_eq!(cfg.custom_devices[0].vid, 0x373B);
+        assert_eq!(cfg.custom_devices[0].pid, 0x101A);
         assert_eq!(cfg.custom_devices[0].parse_device_type(), DeviceType::Mouse);
         assert!(cfg.bluetooth.enabled);
         assert_eq!(

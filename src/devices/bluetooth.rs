@@ -129,12 +129,10 @@ impl DeviceProvider for BluetoothProvider {
         }
 
         let scanned = (self.scanner)();
-        let mut by_mac = HashMap::with_capacity(scanned.len());
+        let mut by_mac = HashMap::new();
         let mut handles: Vec<Box<dyn DeviceHandle>> = Vec::new();
 
         for dev in scanned {
-            by_mac.insert(dev.mac.clone(), dev.clone());
-
             if !dev.connected || dev.battery_percent.is_none() {
                 continue;
             }
@@ -142,6 +140,7 @@ impl DeviceProvider for BluetoothProvider {
             if self.config.is_ignored(&id, &dev.mac, &dev.name) {
                 continue;
             }
+            by_mac.insert(dev.mac.clone(), dev.clone());
 
             let name = self.resolve_name(&id, &dev.mac, &dev.name);
             let device_type = self
@@ -255,12 +254,14 @@ impl DeviceHandle for BluetoothDeviceHandle {
                 }
                 let scanned = (self.scanner)();
                 let mut found: Option<BluetoothDeviceInfo> = None;
-                let mut map = HashMap::with_capacity(scanned.len());
+                let mut map = HashMap::new();
                 for dev in scanned {
                     if dev.mac == self.mac {
                         found = Some(dev.clone());
                     }
-                    map.insert(dev.mac.clone(), dev);
+                    if dev.connected && dev.battery_percent.is_some() {
+                        map.insert(dev.mac.clone(), dev);
+                    }
                 }
                 if let Ok(mut guard) = self.scan_state.lock() {
                     guard.seq = guard.seq.wrapping_add(1);

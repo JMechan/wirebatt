@@ -191,94 +191,99 @@ impl DeviceNotifyListener {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
         let debounce_ms = debounce.as_millis().clamp(50, 10_000) as u32;
 
-        let join_handle = thread::spawn(move || {
-            let seq = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let class_name: Vec<u16> = format!("WireBattHotplug_{}_{}\0", std::process::id(), seq)
-                .encode_utf16()
-                .collect();
-            let window_title: Vec<u16> = "WireBattHotplugWindow\0".encode_utf16().collect();
+        let join_handle = thread::Builder::new()
+            .name("wirebatt-hotplug".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let seq = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let class_name: Vec<u16> =
+                    format!("WireBattHotplug_{}_{}\0", std::process::id(), seq)
+                        .encode_utf16()
+                        .collect();
+                let window_title: Vec<u16> = "WireBattHotplugWindow\0".encode_utf16().collect();
 
-            // SAFETY: Standard Win32 module handle lookup for current process.
-            let hmodule = match unsafe { GetModuleHandleW(None) } {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {e}")));
-                    return;
-                }
-            };
-            let hinstance = HINSTANCE(hmodule.0);
-
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(wnd_proc),
-                hInstance: hinstance,
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-
-            // SAFETY: `wc` points to valid nul-terminated class name for the registration call.
-            let atom = unsafe { RegisterClassW(&wc) };
-            if atom == 0 {
-                let _ = ready_tx.send(Err("RegisterClassW failed".to_owned()));
-                return;
-            }
-
-            let state = Box::new(ListenerState {
-                debounce_ms,
-                interface_filter_active: false,
-                notify_handles: Vec::new(),
-                pending_event: None,
-                on_event: Box::new(on_event),
-            });
-            let state_ptr = Box::into_raw(state);
-
-            // Top-level hidden window (not HWND_MESSAGE) is required to receive WM_DEVICECHANGE broadcasts.
-            // SAFETY: Class was just registered; `state_ptr` ownership transfers to `WM_NCCREATE`/`WM_NCDESTROY`.
-            let hwnd_res = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    PCWSTR(class_name.as_ptr()),
-                    PCWSTR(window_title.as_ptr()),
-                    WS_OVERLAPPEDWINDOW,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    Some(hinstance),
-                    Some(state_ptr as *const c_void),
-                )
-            };
-
-            let hwnd = match hwnd_res {
-                Ok(h) => h,
-                Err(e) => {
-                    // SAFETY: `CreateWindowExW` failed so `WM_NCDESTROY` will not run.
-                    unsafe {
-                        drop(Box::from_raw(state_ptr));
-                        let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
+                // SAFETY: Standard Win32 module handle lookup for current process.
+                let hmodule = match unsafe { GetModuleHandleW(None) } {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {e}")));
+                        return;
                     }
-                    let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {e}")));
+                };
+                let hinstance = HINSTANCE(hmodule.0);
+
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+
+                // SAFETY: `wc` points to valid nul-terminated class name for the registration call.
+                let atom = unsafe { RegisterClassW(&wc) };
+                if atom == 0 {
+                    let _ = ready_tx.send(Err("RegisterClassW failed".to_owned()));
                     return;
                 }
-            };
 
-            let _ = ready_tx.send(Ok(hwnd.0 as isize));
+                let state = Box::new(ListenerState {
+                    debounce_ms,
+                    interface_filter_active: false,
+                    notify_handles: Vec::new(),
+                    pending_event: None,
+                    on_event: Box::new(on_event),
+                });
+                let state_ptr = Box::into_raw(state);
 
-            let mut msg = MSG::default();
-            // SAFETY: Standard Win32 message loop for the thread-local hidden window.
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                // Top-level hidden window (not HWND_MESSAGE) is required to receive WM_DEVICECHANGE broadcasts.
+                // SAFETY: Class was just registered; `state_ptr` ownership transfers to `WM_NCCREATE`/`WM_NCDESTROY`.
+                let hwnd_res = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(window_title.as_ptr()),
+                        WS_OVERLAPPEDWINDOW,
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                        None,
+                        Some(hinstance),
+                        Some(state_ptr as *const c_void),
+                    )
+                };
+
+                let hwnd = match hwnd_res {
+                    Ok(h) => h,
+                    Err(e) => {
+                        // SAFETY: `CreateWindowExW` failed so `WM_NCDESTROY` will not run.
+                        unsafe {
+                            drop(Box::from_raw(state_ptr));
+                            let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
+                        }
+                        let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {e}")));
+                        return;
+                    }
+                };
+
+                let _ = ready_tx.send(Ok(hwnd.0 as isize));
+
+                let mut msg = MSG::default();
+                // SAFETY: Standard Win32 message loop for the thread-local hidden window.
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
-            }
 
-            // SAFETY: Message loop exited after window destruction; unregister our unique class.
-            unsafe {
-                let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
-            }
-        });
+                // SAFETY: Message loop exited after window destruction; unregister our unique class.
+                unsafe {
+                    let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
+                }
+            })
+            .map_err(|e| format!("failed to spawn hotplug listener thread: {e}"))?;
 
         let hwnd_raw = ready_rx
             .recv()
@@ -336,7 +341,7 @@ unsafe fn register_peripheral_interfaces(hwnd: HWND) -> Vec<HDEVNOTIFY> {
         } {
             Ok(handle) => handles.push(handle),
             Err(err) => {
-                tracing::debug!("RegisterDeviceNotificationW({guid:?}) failed: {err}");
+                crate::log_debug!("RegisterDeviceNotificationW({guid:?}) failed: {err}");
             }
         }
     }

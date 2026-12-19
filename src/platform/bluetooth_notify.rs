@@ -276,6 +276,7 @@ impl BluetoothEventMonitor {
 
         let join_handle = thread::Builder::new()
             .name("wirebatt-bt-events".to_owned())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 ensure_com_mta();
                 run_monitor_worker(worker_tx, signal_rx, push_registry, cmd_tx, ready_tx);
@@ -323,7 +324,7 @@ fn ensure_com_mta() {
     // SAFETY: Standard per-thread COM MTA initialization for WinRT watchers.
     let hr = unsafe { CoInitializeEx(Some(ptr::null()), COINIT_MULTITHREADED) };
     if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-        tracing::debug!("bluetooth monitor CoInitializeEx returned {hr:?}");
+        crate::log_debug!("bluetooth monitor CoInitializeEx returned {hr:?}");
     }
 }
 
@@ -349,6 +350,7 @@ struct PnpWatcherGuard {
     watcher: DeviceWatcher,
     added_tok: i64,
     updated_tok: i64,
+    removed_tok: i64,
     enum_tok: i64,
 }
 
@@ -356,6 +358,7 @@ impl Drop for PnpWatcherGuard {
     fn drop(&mut self) {
         let _ = self.watcher.RemoveAdded(self.added_tok);
         let _ = self.watcher.RemoveUpdated(self.updated_tok);
+        let _ = self.watcher.RemoveRemoved(self.removed_tok);
         let _ = self.watcher.RemoveEnumerationCompleted(self.enum_tok);
         let _ = self.watcher.Stop();
     }
@@ -619,6 +622,22 @@ fn start_pnp_watcher(tx: Sender<WorkerSignal>) -> windows::core::Result<PnpWatch
         Ok(())
     }))?;
 
+    let rem_map = Arc::clone(&id_to_mac);
+    let removed_tok = watcher.Removed(&TypedEventHandler::<
+        DeviceWatcher,
+        DeviceInformationUpdate,
+    >::new(move |_, upd| {
+        if let Some(upd) = upd.as_ref() {
+            if let Ok(id_h) = upd.Id() {
+                let id_str = id_h.to_string_lossy();
+                if let Ok(mut g) = rem_map.lock() {
+                    g.remove(&id_str);
+                }
+            }
+        }
+        Ok(())
+    }))?;
+
     let enum_flag = Arc::clone(&enumerated);
     let enum_tok = watcher.EnumerationCompleted(
         &TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
@@ -632,6 +651,7 @@ fn start_pnp_watcher(tx: Sender<WorkerSignal>) -> windows::core::Result<PnpWatch
         watcher,
         added_tok,
         updated_tok,
+        removed_tok,
         enum_tok,
     })
 }
@@ -792,7 +812,7 @@ fn run_monitor_worker(
             Some(g)
         }
         Err(err) => {
-            tracing::debug!("WinRT AEP Bluetooth watcher unavailable: {err}");
+            crate::log_debug!("WinRT AEP Bluetooth watcher unavailable: {err}");
             None
         }
     };
@@ -803,7 +823,7 @@ fn run_monitor_worker(
             Some(g)
         }
         Err(err) => {
-            tracing::debug!("WinRT PnP Bluetooth battery watcher unavailable: {err}");
+            crate::log_debug!("WinRT PnP Bluetooth battery watcher unavailable: {err}");
             None
         }
     };

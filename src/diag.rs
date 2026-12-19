@@ -11,7 +11,7 @@ use crate::protocols::bluetooth::{
     format_mac_colon, infer_device_type, scan_bluetooth_devices, BluetoothDeviceInfo,
 };
 use crate::protocols::hid_vendor::{
-    format_hex, open_hid_by_path, HidBusScanner, HidTransport, DEFAULT_HID_TIMEOUT_MS,
+    format_hex, open_hid_by_path, with_hid_api, HidBusScanner, HidTransport, DEFAULT_HID_TIMEOUT_MS,
 };
 use crate::protocols::xinput::{scan_xinput_slots, XInputSlotInfo};
 use crate::protocols::{compx_nordic52, compx_nordic54, gamesir_sapjoy, leadjoy_zhiwan};
@@ -440,7 +440,7 @@ pub fn run_diagnostics() -> String {
     let hid_devices = match HidBusScanner::new().scan() {
         Ok(list) => list,
         Err(err) => {
-            tracing::warn!("HID bus scan failed during diagnostics: {err}");
+            crate::log_warn!("HID bus scan failed during diagnostics: {err}");
             Vec::new()
         }
     };
@@ -460,21 +460,19 @@ pub fn run_diagnostics() -> String {
         .collect();
 
     if !atk_candidates.is_empty() || !gs_candidates.is_empty() || !lj_candidates.is_empty() {
-        match HidApi::new() {
-            Ok(api) => {
-                for dev in atk_candidates {
-                    probe_atk_interface(&api, dev, &mut probes);
-                }
-                for dev in gs_candidates {
-                    probe_gamesir_interface(&api, dev, &mut probes);
-                }
-                for dev in lj_candidates {
-                    probe_leadjoy_interface(&api, dev, &mut probes);
-                }
+        if let Err(err) = with_hid_api(|api| {
+            for dev in atk_candidates {
+                probe_atk_interface(api, dev, &mut probes);
             }
-            Err(err) => {
-                tracing::warn!("failed to open HidApi for diagnostics: {err}");
+            for dev in gs_candidates {
+                probe_gamesir_interface(api, dev, &mut probes);
             }
+            for dev in lj_candidates {
+                probe_leadjoy_interface(api, dev, &mut probes);
+            }
+            Ok(())
+        }) {
+            crate::log_warn!("failed to open HidApi for diagnostics: {err}");
         }
     }
 

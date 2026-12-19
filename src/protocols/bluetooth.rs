@@ -349,21 +349,24 @@ impl Drop for DevInfoSetGuard {
     }
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 fn is_remote_bluetooth_instance(instance_id: &str) -> bool {
-    let upper = instance_id.to_ascii_uppercase();
-    upper.starts_with("BTHENUM\\")
-        || upper.starts_with("BTHLE\\")
-        || upper.starts_with("BTHLEDEVICE\\")
+    starts_with_ignore_ascii_case(instance_id, "BTHENUM\\")
+        || starts_with_ignore_ascii_case(instance_id, "BTHLE\\")
+        || starts_with_ignore_ascii_case(instance_id, "BTHLEDEVICE\\")
 }
 
 fn is_root_bluetooth_devnode(instance_id: &str) -> bool {
-    let upper = instance_id.to_ascii_uppercase();
-    upper.starts_with("BTHENUM\\DEV_") || upper.starts_with("BTHLE\\DEV_")
+    starts_with_ignore_ascii_case(instance_id, "BTHENUM\\DEV_")
+        || starts_with_ignore_ascii_case(instance_id, "BTHLE\\DEV_")
 }
 
 fn is_ble_instance(instance_id: &str) -> bool {
-    let upper = instance_id.to_ascii_uppercase();
-    upper.starts_with("BTHLE\\") || upper.starts_with("BTHLEDEVICE\\")
+    starts_with_ignore_ascii_case(instance_id, "BTHLE\\")
+        || starts_with_ignore_ascii_case(instance_id, "BTHLEDEVICE\\")
 }
 
 fn decode_utf16_nul_bytes(buf: &[u8]) -> Option<String> {
@@ -371,39 +374,66 @@ fn decode_utf16_nul_bytes(buf: &[u8]) -> Option<String> {
         return None;
     }
     let (chunks, _) = buf.as_chunks::<2>();
-    let words: Vec<u16> = chunks
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&w| w != 0)
-        .collect();
-    if words.is_empty() {
+    let mut stack = [0u16; 128];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<u16>> = None;
+
+    for c in chunks {
+        let w = u16::from_le_bytes(*c);
+        if w == 0 {
+            break;
+        }
+        if let Some(ref mut vec) = overflow {
+            vec.push(w);
+        } else if len < stack.len() {
+            stack[len] = w;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(chunks.len());
+            vec.extend_from_slice(&stack);
+            vec.push(w);
+            overflow = Some(vec);
+        }
+    }
+
+    if let Some(vec) = overflow {
+        Some(String::from_utf16_lossy(&vec))
+    } else if len == 0 {
         None
     } else {
-        Some(String::from_utf16_lossy(&words))
+        Some(String::from_utf16_lossy(&stack[..len]))
     }
 }
 
-fn get_dev_property_raw(
+fn with_dev_property_raw<R>(
     dev_info: HDEVINFO,
     dev_data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
-) -> Option<(DEVPROPTYPE, Vec<u8>)> {
+    f: impl FnOnce(DEVPROPTYPE, &[u8]) -> Option<R>,
+) -> Option<R> {
     let mut prop_type = DEVPROPTYPE::default();
     let mut required_size: u32 = 0;
+    let mut stack_buf = [0u8; 256];
 
-    // SAFETY: Queries required buffer size for an open `SP_DEVINFO_DATA` element.
-    let _ = unsafe {
+    // SAFETY: `stack_buf` is a valid 256-byte buffer; SetupAPI writes at most `stack_buf.len()` bytes
+    // and reports the required size in `required_size` when insufficient.
+    let res = unsafe {
         SetupDiGetDevicePropertyW(
             dev_info,
             dev_data,
             key,
             &mut prop_type,
-            None,
+            Some(&mut stack_buf),
             Some(&mut required_size),
             0,
         )
     };
-    if required_size == 0 || required_size > 4096 {
+    if res.is_ok() {
+        let len = (required_size as usize).min(stack_buf.len());
+        return f(prop_type, &stack_buf[..len]);
+    }
+
+    if required_size <= stack_buf.len() as u32 || required_size > 4096 {
         return None;
     }
 
@@ -421,8 +451,8 @@ fn get_dev_property_raw(
         )
     };
     if res.is_ok() {
-        buf.truncate(required_size as usize);
-        Some((prop_type, buf))
+        let len = (required_size as usize).min(buf.len());
+        f(prop_type, &buf[..len])
     } else {
         None
     }
@@ -433,21 +463,23 @@ fn get_dev_prop_string(
     dev_data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
 ) -> Option<String> {
-    let (ty, buf) = get_dev_property_raw(dev_info, dev_data, key)?;
-    if ty == DEVPROP_TYPE_STRING {
-        decode_utf16_nul_bytes(&buf)
-    } else {
-        None
-    }
+    with_dev_property_raw(dev_info, dev_data, key, |ty, buf| {
+        if ty == DEVPROP_TYPE_STRING {
+            decode_utf16_nul_bytes(buf)
+        } else {
+            None
+        }
+    })
 }
 
 fn get_dev_prop_u8(dev_info: HDEVINFO, dev_data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<u8> {
-    let (ty, buf) = get_dev_property_raw(dev_info, dev_data, key)?;
-    if ty == DEVPROP_TYPE_BYTE && !buf.is_empty() {
-        Some(buf[0])
-    } else {
-        None
-    }
+    with_dev_property_raw(dev_info, dev_data, key, |ty, buf| {
+        if ty == DEVPROP_TYPE_BYTE && !buf.is_empty() {
+            Some(buf[0])
+        } else {
+            None
+        }
+    })
 }
 
 fn get_dev_prop_u32(
@@ -455,12 +487,13 @@ fn get_dev_prop_u32(
     dev_data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
 ) -> Option<u32> {
-    let (ty, buf) = get_dev_property_raw(dev_info, dev_data, key)?;
-    if ty == DEVPROP_TYPE_UINT32 && buf.len() >= 4 {
-        Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
-    } else {
-        None
-    }
+    with_dev_property_raw(dev_info, dev_data, key, |ty, buf| {
+        if ty == DEVPROP_TYPE_UINT32 && buf.len() >= 4 {
+            Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+        } else {
+            None
+        }
+    })
 }
 
 fn get_dev_prop_bool(
@@ -468,13 +501,14 @@ fn get_dev_prop_bool(
     dev_data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
 ) -> Option<bool> {
-    let (ty, buf) = get_dev_property_raw(dev_info, dev_data, key)?;
-    // DEVPROP_BOOLEAN is 1 byte (`0xFF` / `-1` = true, `0x00` = false).
-    if ty == DEVPROP_TYPE_BOOLEAN && !buf.is_empty() {
-        Some(buf[0] != 0)
-    } else {
-        None
-    }
+    with_dev_property_raw(dev_info, dev_data, key, |ty, buf| {
+        // DEVPROP_BOOLEAN is 1 byte (`0xFF` / `-1` = true, `0x00` = false).
+        if ty == DEVPROP_TYPE_BOOLEAN && !buf.is_empty() {
+            Some(buf[0] != 0)
+        } else {
+            None
+        }
+    })
 }
 
 fn get_dev_prop_guid(
@@ -482,27 +516,42 @@ fn get_dev_prop_guid(
     dev_data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
 ) -> Option<GUID> {
-    let (ty, buf) = get_dev_property_raw(dev_info, dev_data, key)?;
-    if ty == DEVPROP_TYPE_GUID && buf.len() >= 16 {
-        let d1 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let d2 = u16::from_le_bytes([buf[4], buf[5]]);
-        let d3 = u16::from_le_bytes([buf[6], buf[7]]);
-        let mut d4 = [0u8; 8];
-        d4.copy_from_slice(&buf[8..16]);
-        let guid = GUID::from_values(d1, d2, d3, d4);
-        if guid != GUID::zeroed() {
-            return Some(guid);
+    with_dev_property_raw(dev_info, dev_data, key, |ty, buf| {
+        if ty == DEVPROP_TYPE_GUID && buf.len() >= 16 {
+            let d1 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let d2 = u16::from_le_bytes([buf[4], buf[5]]);
+            let d3 = u16::from_le_bytes([buf[6], buf[7]]);
+            let mut d4 = [0u8; 8];
+            d4.copy_from_slice(&buf[8..16]);
+            let guid = GUID::from_values(d1, d2, d3, d4);
+            if guid != GUID::zeroed() {
+                return Some(guid);
+            }
         }
-    }
-    None
+        None
+    })
 }
 
 fn get_device_instance_id(dev_info: HDEVINFO, dev_data: &SP_DEVINFO_DATA) -> Option<String> {
     let mut required_chars: u32 = 0;
-    // SAFETY: Queries required UTF-16 character length for the device instance ID.
-    let _ =
-        unsafe { SetupDiGetDeviceInstanceIdW(dev_info, dev_data, None, Some(&mut required_chars)) };
-    if required_chars == 0 || required_chars > 2048 {
+    let mut stack_wide = [0u16; 256];
+    // SAFETY: `stack_wide` holds 256 UTF-16 code units; SetupAPI reports required length if larger.
+    let res = unsafe {
+        SetupDiGetDeviceInstanceIdW(
+            dev_info,
+            dev_data,
+            Some(&mut stack_wide),
+            Some(&mut required_chars),
+        )
+    };
+    if res.is_ok() {
+        let len = stack_wide
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or((required_chars as usize).min(stack_wide.len()));
+        return Some(String::from_utf16_lossy(&stack_wide[..len]));
+    }
+    if required_chars <= stack_wide.len() as u32 || required_chars > 2048 {
         return None;
     }
 
@@ -535,100 +584,144 @@ struct PnpGroupAccumulator {
     is_ble: bool,
 }
 
+const BT_PNP_ENUMERATORS: [&[u16]; 3] = [
+    &[
+        b'B' as u16,
+        b'T' as u16,
+        b'H' as u16,
+        b'E' as u16,
+        b'N' as u16,
+        b'U' as u16,
+        b'M' as u16,
+        0,
+    ],
+    &[
+        b'B' as u16,
+        b'T' as u16,
+        b'H' as u16,
+        b'L' as u16,
+        b'E' as u16,
+        0,
+    ],
+    &[
+        b'B' as u16,
+        b'T' as u16,
+        b'H' as u16,
+        b'L' as u16,
+        b'E' as u16,
+        b'D' as u16,
+        b'E' as u16,
+        b'V' as u16,
+        b'I' as u16,
+        b'C' as u16,
+        b'E' as u16,
+        0,
+    ],
+];
+
 /// Scans connected/present Windows Bluetooth PnP devnodes for battery and device metadata.
 pub fn scan_pnp_bluetooth_devices() -> Vec<BluetoothDeviceInfo> {
-    // SAFETY: Standard SetupAPI enumeration over all currently present PnP devnodes.
-    let raw_set = match unsafe {
-        SetupDiGetClassDevsW(None, PCWSTR::null(), None, DIGCF_ALLCLASSES | DIGCF_PRESENT)
-    } {
-        Ok(set) => set,
-        Err(err) => {
-            tracing::debug!("SetupDiGetClassDevsW failed for Bluetooth PnP scan: {err}");
-            return Vec::new();
-        }
-    };
-    let _guard = DevInfoSetGuard(raw_set);
-
     let mut groups: HashMap<String, PnpGroupAccumulator> = HashMap::new();
     let mut group_order: Vec<String> = Vec::new();
 
-    let mut index: u32 = 0;
-    loop {
-        let mut dev_data = SP_DEVINFO_DATA {
-            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-            ..Default::default()
+    for enumerator in BT_PNP_ENUMERATORS {
+        // SAFETY: `enumerator` is a static NUL-terminated UTF-16 string; enumerates only Bluetooth devnodes.
+        let raw_set = match unsafe {
+            SetupDiGetClassDevsW(
+                None,
+                PCWSTR(enumerator.as_ptr()),
+                None,
+                DIGCF_ALLCLASSES | DIGCF_PRESENT,
+            )
+        } {
+            Ok(set) => set,
+            Err(err) => {
+                crate::log_debug!("SetupDiGetClassDevsW failed for Bluetooth PnP scan: {err}");
+                continue;
+            }
         };
-        // SAFETY: `dev_data.cbSize` is initialized and `raw_set` is valid.
-        if unsafe { SetupDiEnumDeviceInfo(raw_set, index, &mut dev_data) }.is_err() {
-            break;
-        }
-        index += 1;
+        let _guard = DevInfoSetGuard(raw_set);
 
-        let Some(instance_id) = get_device_instance_id(raw_set, &dev_data) else {
-            continue;
-        };
-        if !is_remote_bluetooth_instance(&instance_id) {
-            continue;
-        }
-
-        let prop_mac = get_dev_prop_string(raw_set, &dev_data, &DEVPKEY_BLUETOOTH_DEVICE_ADDRESS)
-            .and_then(|s| normalize_mac(&s));
-        let inst_mac = extract_mac_from_instance_id(&instance_id);
-        let mac = prop_mac.or(inst_mac);
-
-        let container_guid = get_dev_prop_guid(raw_set, &dev_data, &DEVPKEY_Device_ContainerId);
-        let group_key = if let Some(guid) = container_guid {
-            format!("cid:{guid:?}")
-        } else if let Some(ref m) = mac {
-            format!("mac:{m}")
-        } else {
-            continue;
-        };
-
-        if !groups.contains_key(&group_key) {
-            group_order.push(group_key.clone());
-        }
-        let acc = groups.entry(group_key).or_default();
-
-        if acc.mac.is_none() {
-            acc.mac = mac;
-        }
-        if is_ble_instance(&instance_id) {
-            acc.is_ble = true;
-        }
-
-        let is_root = is_root_bluetooth_devnode(&instance_id);
-        let friendly = get_dev_prop_string(raw_set, &dev_data, &DEVPKEY_Device_FriendlyName)
-            .or_else(|| get_dev_prop_string(raw_set, &dev_data, &DEVPKEY_Device_DeviceDesc))
-            .map(|s| clean_bluetooth_name(&s))
-            .filter(|s| !s.is_empty());
-
-        if let Some(name) = friendly {
-            if is_root {
-                acc.root_name = Some(name);
-            } else if acc.fallback_name.is_none() {
-                acc.fallback_name = Some(name);
+        let mut index: u32 = 0;
+        loop {
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `dev_data.cbSize` is initialized and `raw_set` is valid.
+            if unsafe { SetupDiEnumDeviceInfo(raw_set, index, &mut dev_data) }.is_err() {
+                break;
             }
-        }
+            index += 1;
 
-        if let Some(conn) = get_dev_prop_bool(raw_set, &dev_data, &DEVPKEY_DEVICE_IS_CONNECTED) {
-            if is_root {
-                acc.root_connected = Some(conn);
+            let Some(instance_id) = get_device_instance_id(raw_set, &dev_data) else {
+                continue;
+            };
+            if !is_remote_bluetooth_instance(&instance_id) {
+                continue;
             }
-            if conn {
-                acc.any_connected = true;
-            }
-        }
 
-        if acc.battery_percent.is_none() {
-            if let Some(pct) = get_dev_prop_u8(raw_set, &dev_data, &DEVPKEY_BLUETOOTH_BATTERY) {
-                acc.battery_percent = Some(pct.min(100));
-            }
-        }
+            let prop_mac =
+                get_dev_prop_string(raw_set, &dev_data, &DEVPKEY_BLUETOOTH_DEVICE_ADDRESS)
+                    .and_then(|s| normalize_mac(&s));
+            let inst_mac = extract_mac_from_instance_id(&instance_id);
+            let mac = prop_mac.or(inst_mac);
 
-        if acc.class_of_device.is_none() {
-            acc.class_of_device =
-                get_dev_prop_u32(raw_set, &dev_data, &DEVPKEY_BLUETOOTH_CLASS_OF_DEVICE);
+            let container_guid = get_dev_prop_guid(raw_set, &dev_data, &DEVPKEY_Device_ContainerId);
+            let group_key = if let Some(guid) = container_guid {
+                format!("cid:{guid:?}")
+            } else if let Some(ref m) = mac {
+                format!("mac:{m}")
+            } else {
+                continue;
+            };
+
+            if !groups.contains_key(&group_key) {
+                group_order.push(group_key.clone());
+            }
+            let acc = groups.entry(group_key).or_default();
+
+            if acc.mac.is_none() {
+                acc.mac = mac;
+            }
+            if is_ble_instance(&instance_id) {
+                acc.is_ble = true;
+            }
+
+            let is_root = is_root_bluetooth_devnode(&instance_id);
+            let friendly = get_dev_prop_string(raw_set, &dev_data, &DEVPKEY_Device_FriendlyName)
+                .or_else(|| get_dev_prop_string(raw_set, &dev_data, &DEVPKEY_Device_DeviceDesc))
+                .map(|s| clean_bluetooth_name(&s))
+                .filter(|s| !s.is_empty());
+
+            if let Some(name) = friendly {
+                if is_root {
+                    acc.root_name = Some(name);
+                } else if acc.fallback_name.is_none() {
+                    acc.fallback_name = Some(name);
+                }
+            }
+
+            if let Some(conn) = get_dev_prop_bool(raw_set, &dev_data, &DEVPKEY_DEVICE_IS_CONNECTED)
+            {
+                if is_root {
+                    acc.root_connected = Some(conn);
+                }
+                if conn {
+                    acc.any_connected = true;
+                }
+            }
+
+            if acc.battery_percent.is_none() {
+                if let Some(pct) = get_dev_prop_u8(raw_set, &dev_data, &DEVPKEY_BLUETOOTH_BATTERY) {
+                    acc.battery_percent = Some(pct.min(100));
+                }
+            }
+
+            if acc.class_of_device.is_none() {
+                acc.class_of_device =
+                    get_dev_prop_u32(raw_set, &dev_data, &DEVPKEY_BLUETOOTH_CLASS_OF_DEVICE);
+            }
         }
     }
 
@@ -673,7 +766,7 @@ fn ensure_com_initialized() {
     let hr = unsafe { CoInitializeEx(Some(ptr::null()), COINIT_MULTITHREADED) };
     if hr.is_err() && hr != RPC_E_CHANGED_MODE {
         INIT_LOGGED.get_or_init(|| {
-            tracing::debug!("CoInitializeEx(COINIT_MULTITHREADED) returned {hr:?}");
+            crate::log_debug!("CoInitializeEx(COINIT_MULTITHREADED) returned {hr:?}");
         });
     }
 }
@@ -802,7 +895,7 @@ pub fn scan_ble_gatt_devices() -> Vec<BluetoothDeviceInfo> {
     ) {
         Ok(sel) => sel,
         Err(err) => {
-            tracing::debug!("GetDeviceSelectorFromConnectionStatus failed: {err}");
+            crate::log_debug!("GetDeviceSelectorFromConnectionStatus failed: {err}");
             return Vec::new();
         }
     };
@@ -811,7 +904,7 @@ pub fn scan_ble_gatt_devices() -> Vec<BluetoothDeviceInfo> {
         match DeviceInformation::FindAllAsyncAqsFilter(&selector).and_then(|op| op.get()) {
             Ok(c) => c,
             Err(err) => {
-                tracing::debug!("DeviceInformation::FindAllAsyncAqsFilter failed: {err}");
+                crate::log_debug!("DeviceInformation::FindAllAsyncAqsFilter failed: {err}");
                 return Vec::new();
             }
         };

@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use hidapi::HidApi;
-
 use crate::config::AppConfig;
 use crate::core::bus::{BusSnapshot, HidDeviceInfo};
 use crate::core::model::{
@@ -15,7 +13,9 @@ use crate::core::provider::{DeviceHandle, DeviceProvider};
 use crate::devices::atk::TransportFactory;
 use crate::devices::gamesir::is_gamesir_vendor_hid;
 use crate::protocols::gamesir_sapjoy;
-use crate::protocols::hid_vendor::{open_hid_by_path, HidTransport, DEFAULT_HID_TIMEOUT_MS};
+use crate::protocols::hid_vendor::{
+    open_hid_transport_by_path, HidTransport, DEFAULT_HID_TIMEOUT_MS,
+};
 use crate::protocols::leadjoy_zhiwan;
 use crate::protocols::xinput::{scan_xinput_slots, XInputBatteryType, XInputSlotInfo};
 
@@ -45,12 +45,10 @@ pub struct LeadJoyHidProvider {
 }
 
 impl LeadJoyHidProvider {
-    /// Creates a [`LeadJoyHidProvider`] wired to real `hidapi`.
+    /// Creates a [`LeadJoyHidProvider`] wired to the shared `hidapi` context.
     pub fn from_config(config: &AppConfig) -> Self {
         let factory: TransportFactory = Arc::new(|path: &str| {
-            let api = HidApi::new()
-                .map_err(|e| DeviceError::Io(format!("failed to initialize HidApi: {e}")))?;
-            let transport = open_hid_by_path(&api, path)?;
+            let transport = open_hid_transport_by_path(path)?;
             Ok(Box::new(transport) as Box<dyn HidTransport>)
         });
         Self::with_factory(config, factory, None)

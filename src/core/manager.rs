@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -411,13 +412,76 @@ impl Drop for ManagerHandle {
     }
 }
 
+/// Compares two ordered device snapshot slices by display fields only (ignoring `last_updated`).
+pub fn snapshots_display_equal(a: &[DeviceSnapshot], b: &[DeviceSnapshot]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+        lhs.id == rhs.id
+            && lhs.name == rhs.name
+            && lhs.device_type == rhs.device_type
+            && lhs.connection == rhs.connection
+            && lhs.level == rhs.level
+            && lhs.state == rhs.state
+            && lhs.voltage_mv == rhs.voltage_mv
+    })
+}
+
+/// Optional callback invoked after enqueueing a [`ManagerEvent`] to wake an event-driven UI.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct EventEmitter {
+    tx: Sender<ManagerEvent>,
+    on_event: Option<WakeCallback>,
+}
+
+impl EventEmitter {
+    #[cfg(test)]
+    fn without_wake(tx: Sender<ManagerEvent>) -> Self {
+        Self { tx, on_event: None }
+    }
+
+    fn emit(&self, event: ManagerEvent) {
+        if self.tx.send(event).is_ok() {
+            if let Some(wake) = &self.on_event {
+                wake();
+            }
+        }
+    }
+}
+
 /// Spawns the background manager thread and returns a [`ManagerHandle`].
 pub fn spawn_manager<S, C, D>(
+    scanner: S,
+    registry: ProviderRegistry,
+    initial_config: AppConfig,
+    config_backend: C,
+    diag_backend: D,
+) -> ManagerHandle
+where
+    S: BusScanner + 'static,
+    C: ConfigBackend + 'static,
+    D: DiagBackend + 'static,
+{
+    spawn_manager_with_wake(
+        scanner,
+        registry,
+        initial_config,
+        config_backend,
+        diag_backend,
+        None,
+    )
+}
+
+/// Spawns the background manager thread with an optional wake callback invoked after each event.
+pub fn spawn_manager_with_wake<S, C, D>(
     scanner: S,
     mut registry: ProviderRegistry,
     initial_config: AppConfig,
     mut config_backend: C,
     mut diag_backend: D,
+    on_event: Option<WakeCallback>,
 ) -> ManagerHandle
 where
     S: BusScanner + 'static,
@@ -426,25 +490,31 @@ where
 {
     let (cmd_tx, cmd_rx) = unbounded::<UiCommand>();
     let (event_tx, event_rx) = unbounded::<ManagerEvent>();
+    let emitter = EventEmitter {
+        tx: event_tx,
+        on_event,
+    };
 
-    let join_handle = thread::spawn(move || {
+    let worker = move || {
         let mut bus_scanner = CachedBusScanner::new(scanner);
         let mut config = initial_config.sanitized();
         let mut tracker = BatteryStateTracker::new();
         let mut active_handles: HashMap<String, ActiveHandle> = HashMap::new();
+        let mut last_emitted: Option<Vec<DeviceSnapshot>> = None;
 
         let mut last_poll_at = Instant::now();
         let mut last_full_discovery_at = last_poll_at;
-        run_poll_cycle(
+        run_poll_cycle_inner(
             &mut bus_scanner,
             &registry,
             &mut active_handles,
             &mut tracker,
             &config.general,
             &config.notification,
-            &event_tx,
+            &emitter,
             PollCycleMode::FullDiscovery,
             &mut last_full_discovery_at,
+            Some(&mut last_emitted),
         );
 
         let mut next_poll_at =
@@ -457,16 +527,17 @@ where
                     match msg {
                         Ok(UiCommand::RefreshNow) => {
                             last_poll_at = Instant::now();
-                            run_poll_cycle(
+                            run_poll_cycle_inner(
                                 &mut bus_scanner,
                                 &registry,
                                 &mut active_handles,
                                 &mut tracker,
                                 &config.general,
                                 &config.notification,
-                                &event_tx,
+                                &emitter,
                                 PollCycleMode::FullDiscovery,
                                 &mut last_full_discovery_at,
+                                Some(&mut last_emitted),
                             );
                             next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
                         }
@@ -476,24 +547,25 @@ where
                             | UiCommand::BluetoothTopologyChanged),
                         ) => {
                             if matches!(cmd, UiCommand::SystemResumed) {
-                                tracing::info!("system resume detected; refreshing devices");
+                                crate::log_info!("system resume detected; refreshing devices");
                             } else if matches!(cmd, UiCommand::BluetoothTopologyChanged) {
-                                tracing::debug!("bluetooth topology changed; refreshing devices");
+                                crate::log_debug!("bluetooth topology changed; refreshing devices");
                             }
                             let now = Instant::now();
                             tracker.trigger_fast_poll_window(now);
                             active_handles.clear();
                             last_poll_at = now;
-                            run_poll_cycle(
+                            run_poll_cycle_inner(
                                 &mut bus_scanner,
                                 &registry,
                                 &mut active_handles,
                                 &mut tracker,
                                 &config.general,
                                 &config.notification,
-                                &event_tx,
+                                &emitter,
                                 PollCycleMode::FullDiscovery,
                                 &mut last_full_discovery_at,
+                                Some(&mut last_emitted),
                             );
                             next_poll_at =
                                 last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
@@ -507,10 +579,11 @@ where
                                 &config.notification,
                             );
                             if updated {
-                                let _ = event_tx
-                                    .send(ManagerEvent::DevicesUpdated(tracker.snapshots()));
+                                let snapshots = tracker.snapshots();
+                                last_emitted = Some(snapshots.clone());
+                                emitter.emit(ManagerEvent::DevicesUpdated(snapshots));
                                 if let Some(alert) = alert {
-                                    let _ = event_tx.send(ManagerEvent::LowBatteryTriggered {
+                                    emitter.emit(ManagerEvent::LowBatteryTriggered {
                                         device_id: alert.device_id,
                                         device_name: alert.device_name,
                                         level: alert.level,
@@ -519,16 +592,17 @@ where
                             } else {
                                 active_handles.clear();
                                 last_poll_at = now;
-                                run_poll_cycle(
+                                run_poll_cycle_inner(
                                     &mut bus_scanner,
                                     &registry,
                                     &mut active_handles,
                                     &mut tracker,
                                     &config.general,
                                     &config.notification,
-                                    &event_tx,
+                                    &emitter,
                                     PollCycleMode::FullDiscovery,
                                     &mut last_full_discovery_at,
+                                    Some(&mut last_emitted),
                                 );
                                 next_poll_at = last_poll_at
                                     + tracker.current_poll_interval(&config.general, last_poll_at);
@@ -538,9 +612,9 @@ where
                             config.general.poll_interval_secs = secs;
                             config = config.sanitized();
                             if let Err(err) = config_backend.save(&config) {
-                                tracing::warn!("failed to save config after SetPollInterval: {err}");
+                                crate::log_warn!("failed to save config after SetPollInterval: {err}");
                             }
-                            let _ = event_tx.send(ManagerEvent::ConfigSaved(config.clone()));
+                            emitter.emit(ManagerEvent::ConfigSaved(config.clone()));
                             let now = Instant::now();
                             next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, now);
                         }
@@ -550,11 +624,11 @@ where
                             config.notification.low_battery_threshold = threshold;
                             config = config.sanitized();
                             if let Err(err) = config_backend.save(&config) {
-                                tracing::warn!("failed to save config after SetLowBatteryAlert: {err}");
+                                crate::log_warn!("failed to save config after SetLowBatteryAlert: {err}");
                             }
-                            let _ = event_tx.send(ManagerEvent::ConfigSaved(config.clone()));
+                            emitter.emit(ManagerEvent::ConfigSaved(config.clone()));
                             for alert in tracker.on_notification_config_changed(old_threshold, &config.notification) {
-                                let _ = event_tx.send(ManagerEvent::LowBatteryTriggered {
+                                emitter.emit(ManagerEvent::LowBatteryTriggered {
                                     device_id: alert.device_id,
                                     device_name: alert.device_name,
                                     level: alert.level,
@@ -568,31 +642,32 @@ where
                                 registry = new_registry;
                                 active_handles.clear();
                             }
-                            let _ = event_tx.send(ManagerEvent::ConfigSaved(config.clone()));
+                            emitter.emit(ManagerEvent::ConfigSaved(config.clone()));
                             for alert in tracker.on_notification_config_changed(old_threshold, &config.notification) {
-                                let _ = event_tx.send(ManagerEvent::LowBatteryTriggered {
+                                emitter.emit(ManagerEvent::LowBatteryTriggered {
                                     device_id: alert.device_id,
                                     device_name: alert.device_name,
                                     level: alert.level,
                                 });
                             }
                             last_poll_at = Instant::now();
-                            run_poll_cycle(
+                            run_poll_cycle_inner(
                                 &mut bus_scanner,
                                 &registry,
                                 &mut active_handles,
                                 &mut tracker,
                                 &config.general,
                                 &config.notification,
-                                &event_tx,
+                                &emitter,
                                 PollCycleMode::FullDiscovery,
                                 &mut last_full_discovery_at,
+                                Some(&mut last_emitted),
                             );
                             next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
                         }
                         Ok(UiCommand::ExportDiag(path)) => {
                             let res = diag_backend.export(&path).map(|()| path);
-                            let _ = event_tx.send(ManagerEvent::DiagExported(res));
+                            emitter.emit(ManagerEvent::DiagExported(res));
                         }
                         Ok(UiCommand::Shutdown) | Err(_) => {
                             break;
@@ -601,22 +676,29 @@ where
                 }
                 recv(after(remaining)) -> _ => {
                     last_poll_at = Instant::now();
-                    run_poll_cycle(
+                    run_poll_cycle_inner(
                         &mut bus_scanner,
                         &registry,
                         &mut active_handles,
                         &mut tracker,
                         &config.general,
                         &config.notification,
-                        &event_tx,
+                        &emitter,
                         PollCycleMode::ScheduledTimer,
                         &mut last_full_discovery_at,
+                        Some(&mut last_emitted),
                     );
                     next_poll_at = last_poll_at + tracker.current_poll_interval(&config.general, last_poll_at);
                 }
             }
         }
-    });
+    };
+
+    let join_handle = thread::Builder::new()
+        .name("wirebatt-manager".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(worker)
+        .expect("failed to spawn manager thread");
 
     ManagerHandle {
         cmd_tx,
@@ -636,6 +718,7 @@ enum PollCycleMode {
     ScheduledTimer,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_poll_cycle<S: BusScanner>(
     bus_scanner: &mut CachedBusScanner<S>,
@@ -647,6 +730,34 @@ fn run_poll_cycle<S: BusScanner>(
     event_tx: &Sender<ManagerEvent>,
     mode: PollCycleMode,
     last_full_discovery_at: &mut Instant,
+) {
+    let emitter = EventEmitter::without_wake(event_tx.clone());
+    run_poll_cycle_inner(
+        bus_scanner,
+        registry,
+        active_handles,
+        tracker,
+        general,
+        notif,
+        &emitter,
+        mode,
+        last_full_discovery_at,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_poll_cycle_inner<S: BusScanner>(
+    bus_scanner: &mut CachedBusScanner<S>,
+    registry: &ProviderRegistry,
+    active_handles: &mut HashMap<String, ActiveHandle>,
+    tracker: &mut BatteryStateTracker,
+    general: &GeneralConfig,
+    notif: &NotificationConfig,
+    emitter: &EventEmitter,
+    mode: PollCycleMode,
+    last_full_discovery_at: &mut Instant,
+    last_emitted: Option<&mut Option<Vec<DeviceSnapshot>>>,
 ) {
     let cycle_now = Instant::now();
     let do_full_discovery = match mode {
@@ -687,9 +798,10 @@ fn run_poll_cycle<S: BusScanner>(
             tracker.prune_missing(&tracked_ids);
         }
         Err(err) => {
-            tracing::warn!("bus scan failed during poll cycle: {err}");
+            crate::log_warn!("bus scan failed during poll cycle: {err}");
         }
     }
+    bus_scanner.clear();
 
     let mut alerts = Vec::new();
     let now = Instant::now();
@@ -716,9 +828,28 @@ fn run_poll_cycle<S: BusScanner>(
         }
     }
 
-    let _ = event_tx.send(ManagerEvent::DevicesUpdated(tracker.snapshots()));
+    let snapshots = tracker.snapshots();
+    let should_emit = match last_emitted {
+        Some(slot) => {
+            let unchanged = mode == PollCycleMode::ScheduledTimer
+                && slot
+                    .as_deref()
+                    .is_some_and(|prev| snapshots_display_equal(prev, &snapshots));
+            if unchanged {
+                false
+            } else {
+                *slot = Some(snapshots.clone());
+                true
+            }
+        }
+        None => true,
+    };
+
+    if should_emit {
+        emitter.emit(ManagerEvent::DevicesUpdated(snapshots));
+    }
     for alert in alerts {
-        let _ = event_tx.send(ManagerEvent::LowBatteryTriggered {
+        emitter.emit(ManagerEvent::LowBatteryTriggered {
             device_id: alert.device_id,
             device_name: alert.device_name,
             level: alert.level,
@@ -1360,5 +1491,149 @@ mod tests {
         assert_eq!(hid_polls.load(Ordering::SeqCst), 2);
         assert_eq!(handles.len(), 3);
         let _ = rx.try_recv().expect("scheduled timer event");
+    }
+
+    #[test]
+    fn snapshots_display_equal_ignores_timestamp_and_scheduled_tick_suppresses_duplicates() {
+        let t0 = Instant::now();
+        let a = mk_snap("atk:1", BatteryLevel::Percent(80), PowerState::Discharging);
+        let mut b = a.clone();
+        b.last_updated = t0 + Duration::from_secs(60);
+        assert!(snapshots_display_equal(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&b)
+        ));
+
+        b.level = BatteryLevel::Percent(79);
+        assert!(!snapshots_display_equal(
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&b)
+        ));
+
+        let mut c = a.clone();
+        c.state = PowerState::Charging;
+        assert!(!snapshots_display_equal(std::slice::from_ref(&a), &[c]));
+
+        let mut d = a.clone();
+        d.voltage_mv = Some(4000);
+        assert!(!snapshots_display_equal(&[a], &[d]));
+
+        let pct = Arc::new(AtomicU8::new(80));
+        let mut registry = ProviderRegistry::new();
+        registry.register(Box::new(MockProvider {
+            pct: Arc::clone(&pct),
+        }));
+        let mut scanner = CachedBusScanner::new(MockScanner);
+        let mut handles = HashMap::new();
+        let mut tracker = BatteryStateTracker::new();
+        let general = GeneralConfig::default();
+        let notif = NotificationConfig::default();
+        let (tx, rx) = unbounded();
+        let emitter = EventEmitter::without_wake(tx);
+        let mut last_full = Instant::now();
+        let mut last_emitted: Option<Vec<DeviceSnapshot>> = None;
+
+        // First cycle emits initial snapshot.
+        run_poll_cycle_inner(
+            &mut scanner,
+            &registry,
+            &mut handles,
+            &mut tracker,
+            &general,
+            &notif,
+            &emitter,
+            PollCycleMode::FullDiscovery,
+            &mut last_full,
+            Some(&mut last_emitted),
+        );
+        assert!(rx.try_recv().is_ok());
+
+        // Unchanged ScheduledTimer tick suppresses duplicate DevicesUpdated.
+        run_poll_cycle_inner(
+            &mut scanner,
+            &registry,
+            &mut handles,
+            &mut tracker,
+            &general,
+            &notif,
+            &emitter,
+            PollCycleMode::ScheduledTimer,
+            &mut last_full,
+            Some(&mut last_emitted),
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Changed battery level emits again.
+        pct.store(75, Ordering::SeqCst);
+        run_poll_cycle_inner(
+            &mut scanner,
+            &registry,
+            &mut handles,
+            &mut tracker,
+            &general,
+            &notif,
+            &emitter,
+            PollCycleMode::ScheduledTimer,
+            &mut last_full,
+            Some(&mut last_emitted),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ManagerEvent::DevicesUpdated(v)) if v[0].level == BatteryLevel::Percent(75)
+        ));
+    }
+
+    #[test]
+    fn spawn_manager_with_wake_invokes_callback_for_emitted_events() {
+        let pct = Arc::new(AtomicU8::new(80));
+        let mut registry = ProviderRegistry::new();
+        registry.register(Box::new(MockProvider {
+            pct: Arc::clone(&pct),
+        }));
+
+        let wakes = Arc::new(AtomicU8::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let handle = spawn_manager_with_wake(
+            MockScanner,
+            registry,
+            AppConfig::default(),
+            MockConfigBackend { saved },
+            MockDiagBackend,
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+
+        let _ = handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial event");
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+
+        let before_cfg = wakes.load(Ordering::SeqCst);
+        handle
+            .send(UiCommand::SetPollInterval(30))
+            .expect("set poll");
+        let _ = handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("config saved event");
+        assert!(wakes.load(Ordering::SeqCst) > before_cfg);
+
+        let before_low = wakes.load(Ordering::SeqCst);
+        pct.store(10, Ordering::SeqCst);
+        handle.send(UiCommand::RefreshNow).expect("refresh low");
+        let _ = handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("update event");
+        let _ = handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("low alert event");
+        assert!(wakes.load(Ordering::SeqCst) >= before_low + 2);
+
+        handle.shutdown();
     }
 }

@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 pub mod devices;
 pub mod diag;
+pub mod logging;
 pub mod platform;
 pub mod protocols;
 pub mod ui;
