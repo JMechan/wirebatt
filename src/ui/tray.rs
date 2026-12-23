@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crossbeam_channel::Receiver;
 use tray_icon::menu::{
     CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
@@ -17,6 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{save_atomic, AppConfig};
 use crate::core::manager::{snapshots_display_equal, ManagerEvent, ManagerHandle, UiCommand};
 use crate::core::model::{BatteryLevel, DeviceSnapshot, PowerState};
+use crate::platform::update::{
+    ReleaseInfo, UpdateCheckEvent, UpdateCheckOutcome, UpdateCheckTrigger,
+};
 use crate::platform::Win32WakeEvent;
 use crate::ui::icon::{
     detect_taskbar_theme, render_tray_icon_rgba, select_icon_state, TaskbarTheme, TrayIconState,
@@ -33,12 +37,38 @@ pub type LowBatteryCallback = Box<dyn FnMut(&str, BatteryLevel)>;
 pub type IsAutostartCallback = Box<dyn FnMut() -> bool>;
 /// Callback toggling auto-start at Windows login and returning the resulting state.
 pub type ToggleAutostartCallback = Box<dyn FnMut(bool) -> Result<bool, String>>;
+/// Callback starting an asynchronous update check.
+pub type CheckUpdateCallback = Box<dyn FnMut(UpdateCheckTrigger)>;
+/// Callback invoked when a background update check completes.
+pub type UpdateEventCallback = Box<dyn FnMut(&UpdateCheckEvent)>;
+/// Callback opening an external release URL in the browser.
+pub type OpenUrlCallback = Box<dyn FnMut(&str)>;
 
-/// Callbacks injected into the tray loop for platform notifications and autostart.
+/// Latest known update-check status rendered inside the tray submenu.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    UpToDate,
+    UpdateAvailable(ReleaseInfo),
+    Failed,
+}
+
+/// UI state backing the tray's update-check submenu.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateUiState {
+    pub checking: bool,
+    pub status: UpdateStatus,
+}
+
+/// Callbacks injected into the tray loop for platform notifications, autostart, and updates.
 pub struct TrayCallbacks {
     pub on_low_battery: LowBatteryCallback,
     pub is_autostart: IsAutostartCallback,
     pub on_toggle_autostart: ToggleAutostartCallback,
+    pub on_check_update: CheckUpdateCallback,
+    pub on_update_event: UpdateEventCallback,
+    pub on_open_url: OpenUrlCallback,
 }
 
 impl Default for TrayCallbacks {
@@ -49,6 +79,9 @@ impl Default for TrayCallbacks {
             }),
             is_autostart: Box::new(|| false),
             on_toggle_autostart: Box::new(Ok),
+            on_check_update: Box::new(|_| {}),
+            on_update_event: Box::new(|_| {}),
+            on_open_url: Box::new(|_| {}),
         }
     }
 }
@@ -103,6 +136,29 @@ pub fn format_alert_submenu_title(enabled: bool, threshold: u8) -> String {
     }
 }
 
+/// Formats the update-check submenu title.
+pub fn format_update_submenu_title(state: &UpdateUiState) -> String {
+    if let UpdateStatus::UpdateAvailable(info) = &state.status {
+        format!("🆕 发现新版本 ({})", info.tag_name)
+    } else if state.checking {
+        "⏳ 检查更新 (检查中...)".to_owned()
+    } else {
+        "⬆️ 检查更新".to_owned()
+    }
+}
+
+/// Formats the disabled status line inside the update-check submenu.
+pub fn format_update_status_label(state: &UpdateUiState, current_version: &str) -> String {
+    match &state.status {
+        UpdateStatus::UpdateAvailable(info) => {
+            format!("当前版本: v{current_version} → {}", info.tag_name)
+        }
+        UpdateStatus::UpToDate => format!("已是最新版本 (v{current_version})"),
+        UpdateStatus::Failed => format!("上次检查失败 (当前 v{current_version})"),
+        UpdateStatus::Idle => format!("当前版本: v{current_version}"),
+    }
+}
+
 struct MenuIds {
     refresh: MenuId,
     poll_items: Vec<(u64, MenuId)>,
@@ -111,6 +167,9 @@ struct MenuIds {
     open_config: MenuId,
     export_diag: MenuId,
     autostart: MenuId,
+    update_download: Option<MenuId>,
+    update_check_now: Option<MenuId>,
+    update_auto_toggle: MenuId,
     quit: MenuId,
 }
 
@@ -118,6 +177,7 @@ fn build_tray_menu(
     devices: &[DeviceSnapshot],
     config: &AppConfig,
     autostart_enabled: bool,
+    update_state: &UpdateUiState,
 ) -> Result<(Menu, MenuIds), String> {
     let menu = Menu::new();
 
@@ -207,6 +267,56 @@ fn build_tray_menu(
     let autostart_id = autostart_item.id().clone();
     menu.append(&autostart_item).map_err(|e| e.to_string())?;
 
+    let update_submenu = Submenu::new(format_update_submenu_title(update_state), true);
+    let update_download = if let UpdateStatus::UpdateAvailable(info) = &update_state.status {
+        let download_item = MenuItem::new(format!("✨ 前往下载 {}", info.tag_name), true, None);
+        let id = download_item.id().clone();
+        update_submenu
+            .append(&download_item)
+            .map_err(|e| e.to_string())?;
+        update_submenu
+            .append(&PredefinedMenuItem::separator())
+            .map_err(|e| e.to_string())?;
+        Some(id)
+    } else {
+        None
+    };
+
+    let update_check_now = if update_state.checking {
+        let checking_item = MenuItem::new("⏳ 正在检查更新...", false, None);
+        update_submenu
+            .append(&checking_item)
+            .map_err(|e| e.to_string())?;
+        None
+    } else {
+        let check_item = MenuItem::new("🔍 立即检查更新", true, None);
+        let id = check_item.id().clone();
+        update_submenu
+            .append(&check_item)
+            .map_err(|e| e.to_string())?;
+        Some(id)
+    };
+
+    let update_auto_item =
+        CheckMenuItem::new("启动时检查更新", true, config.update.check_on_startup, None);
+    let update_auto_toggle = update_auto_item.id().clone();
+    update_submenu
+        .append(&update_auto_item)
+        .map_err(|e| e.to_string())?;
+    update_submenu
+        .append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+
+    let status_item = MenuItem::new(
+        format_update_status_label(update_state, crate::app_version()),
+        false,
+        None,
+    );
+    update_submenu
+        .append(&status_item)
+        .map_err(|e| e.to_string())?;
+    menu.append(&update_submenu).map_err(|e| e.to_string())?;
+
     let quit_item = MenuItem::new("❌ 退出", true, None);
     let quit_id = quit_item.id().clone();
     menu.append(&quit_item).map_err(|e| e.to_string())?;
@@ -221,6 +331,9 @@ fn build_tray_menu(
             open_config: open_config_id,
             export_diag: export_diag_id,
             autostart: autostart_id,
+            update_download,
+            update_check_now,
+            update_auto_toggle,
             quit: quit_id,
         },
     ))
@@ -253,12 +366,20 @@ pub fn run_tray(
     initial_config: AppConfig,
     mut callbacks: TrayCallbacks,
     wake_event: Arc<Win32WakeEvent>,
+    update_rx: Receiver<UpdateCheckEvent>,
 ) -> Result<(), String> {
     let mut devices: Vec<DeviceSnapshot> = Vec::new();
     let mut config = initial_config;
     let mut autostart_enabled = (callbacks.is_autostart)();
+    let mut update_state = UpdateUiState::default();
 
-    let (initial_menu, mut menu_ids) = build_tray_menu(&devices, &config, autostart_enabled)?;
+    if config.update.check_on_startup {
+        update_state.checking = true;
+        (callbacks.on_check_update)(UpdateCheckTrigger::Startup);
+    }
+
+    let (initial_menu, mut menu_ids) =
+        build_tray_menu(&devices, &config, autostart_enabled, &update_state)?;
     let initial_icon_state = select_icon_state(&devices, config.notification.low_battery_threshold);
     let initial_theme = detect_taskbar_theme();
     let initial_icon = build_tray_icon(initial_icon_state, initial_theme)?;
@@ -338,6 +459,25 @@ pub fn run_tray(
             }
         }
 
+        while let Ok(update_event) = update_rx.try_recv() {
+            update_state.checking = false;
+            match &update_event.result {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    update_state.status = UpdateStatus::UpdateAvailable(info.clone());
+                }
+                Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                    update_state.status = UpdateStatus::UpToDate;
+                }
+                Err(_) => {
+                    if !matches!(update_state.status, UpdateStatus::UpdateAvailable(_)) {
+                        update_state.status = UpdateStatus::Failed;
+                    }
+                }
+            }
+            (callbacks.on_update_event)(&update_event);
+            needs_menu_refresh = true;
+        }
+
         let mut should_quit = false;
         while let Ok(event) = menu_rx.try_recv() {
             let id = event.id;
@@ -368,6 +508,20 @@ pub fn run_tray(
                     }
                     Err(err) => crate::log_warn!("failed to toggle autostart: {err}"),
                 }
+            } else if menu_ids.update_download.as_ref() == Some(&id) {
+                if let UpdateStatus::UpdateAvailable(info) = &update_state.status {
+                    (callbacks.on_open_url)(&info.release_url);
+                }
+            } else if menu_ids.update_check_now.as_ref() == Some(&id) {
+                if !update_state.checking {
+                    update_state.checking = true;
+                    needs_menu_refresh = true;
+                    (callbacks.on_check_update)(UpdateCheckTrigger::Manual);
+                }
+            } else if id == menu_ids.update_auto_toggle {
+                let _ = handle.send(UiCommand::SetUpdateCheckEnabled(
+                    !config.update.check_on_startup,
+                ));
             } else if let Some((secs, _)) = menu_ids.poll_items.iter().find(|(_, pid)| *pid == id) {
                 let _ = handle.send(UiCommand::SetPollInterval(*secs));
             } else if let Some((pct, _)) =
@@ -396,7 +550,7 @@ pub fn run_tray(
         }
 
         if needs_menu_refresh {
-            match build_tray_menu(&devices, &config, autostart_enabled) {
+            match build_tray_menu(&devices, &config, autostart_enabled, &update_state) {
                 Ok((new_menu, new_ids)) => {
                     tray_icon.set_menu(Some(Box::new(new_menu)));
                     menu_ids = new_ids;
@@ -432,7 +586,11 @@ pub fn run_tray(
             crate::platform::trim_working_set_throttled(Duration::from_secs(30));
         }
 
-        if handle.events().is_empty() && menu_rx.is_empty() && tray_rx.is_empty() {
+        if handle.events().is_empty()
+            && update_rx.is_empty()
+            && menu_rx.is_empty()
+            && tray_rx.is_empty()
+        {
             wake_event.wait_for_message_or_signal()?;
         }
     }
@@ -490,6 +648,61 @@ mod tests {
         assert_eq!(
             format_alert_submenu_title(false, 20),
             "🔔 低电通知 (已关闭)"
+        );
+    }
+
+    #[test]
+    fn formats_update_submenu_titles_and_status_labels() {
+        let idle = UpdateUiState::default();
+        assert_eq!(format_update_submenu_title(&idle), "⬆️ 检查更新");
+        assert_eq!(
+            format_update_status_label(&idle, "0.2.1"),
+            "当前版本: v0.2.1"
+        );
+
+        let checking = UpdateUiState {
+            checking: true,
+            status: UpdateStatus::Idle,
+        };
+        assert_eq!(
+            format_update_submenu_title(&checking),
+            "⏳ 检查更新 (检查中...)"
+        );
+
+        let up_to_date = UpdateUiState {
+            checking: false,
+            status: UpdateStatus::UpToDate,
+        };
+        assert_eq!(format_update_submenu_title(&up_to_date), "⬆️ 检查更新");
+        assert_eq!(
+            format_update_status_label(&up_to_date, "0.2.1"),
+            "已是最新版本 (v0.2.1)"
+        );
+
+        let failed = UpdateUiState {
+            checking: false,
+            status: UpdateStatus::Failed,
+        };
+        assert_eq!(
+            format_update_status_label(&failed, "0.2.1"),
+            "上次检查失败 (当前 v0.2.1)"
+        );
+
+        let available = UpdateUiState {
+            checking: false,
+            status: UpdateStatus::UpdateAvailable(ReleaseInfo {
+                version: "0.3.0".to_owned(),
+                tag_name: "v0.3.0".to_owned(),
+                release_url: "https://github.com/JMechan/wirebatt/releases/tag/v0.3.0".to_owned(),
+            }),
+        };
+        assert_eq!(
+            format_update_submenu_title(&available),
+            "🆕 发现新版本 (v0.3.0)"
+        );
+        assert_eq!(
+            format_update_status_label(&available, "0.2.1"),
+            "当前版本: v0.2.1 → v0.3.0"
         );
     }
 }

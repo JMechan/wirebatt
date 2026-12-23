@@ -36,6 +36,7 @@ pub enum UiCommand {
         enabled: bool,
         threshold: u8,
     },
+    SetUpdateCheckEnabled(bool),
     ReloadConfig,
     ExportDiag(PathBuf),
     Shutdown,
@@ -634,6 +635,16 @@ where
                                     level: alert.level,
                                 });
                             }
+                        }
+                        Ok(UiCommand::SetUpdateCheckEnabled(enabled)) => {
+                            config.update.check_on_startup = enabled;
+                            config = config.sanitized();
+                            if let Err(err) = config_backend.save(&config) {
+                                crate::log_warn!(
+                                    "failed to save config after SetUpdateCheckEnabled: {err}"
+                                );
+                            }
+                            emitter.emit(ManagerEvent::ConfigSaved(config.clone()));
                         }
                         Ok(UiCommand::ReloadConfig) => {
                             let old_threshold = config.notification.low_battery_threshold;

@@ -22,6 +22,10 @@ ignored_devices = ["00:11:22:33:44:55"]
 [bluetooth.device_types]
 "aa:bb:cc:dd:ee:ff" = "headset"
 
+[update]
+# 是否在每次启动时检查更新，默认开启，可通过托盘菜单切换
+check_on_startup = true
+
 # 自定义设备别名（按稳定 ID 或 VID:PID 匹配）
 [aliases]
 "373b:1216" = "ATK 蜻蜓 A9 Plus"

@@ -50,21 +50,61 @@ pub fn escape_xml(input: &str) -> String {
 
 /// Builds the WinRT Toast XML payload for a low-battery alert.
 pub fn build_toast_xml(msg: &LowBatteryToastMessage) -> String {
-    let title = escape_xml(&msg.title);
-    let body = escape_xml(&msg.body);
+    build_toast_xml_with_launch(&msg.title, &msg.body, None)
+}
+
+/// Builds the WinRT Toast XML payload with an optional HTTPS protocol launch URL.
+pub fn build_toast_xml_with_launch(title: &str, body: &str, launch_url: Option<&str>) -> String {
+    let title = escape_xml(title);
+    let body = escape_xml(body);
+    let launch_attrs = match launch_url {
+        Some(url) if url.starts_with("https://") => {
+            format!(
+                " activationType=\"protocol\" launch=\"{}\"",
+                escape_xml(url)
+            )
+        }
+        _ => String::new(),
+    };
     format!(
-        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>"
+        "<toast duration=\"short\"{launch_attrs}><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>"
     )
 }
 
-fn send_toast_winrt(msg: &LowBatteryToastMessage) -> windows::core::Result<()> {
+/// Builds the localized update-available notification payload.
+pub fn build_update_available_toast(
+    current_version: &str,
+    latest_tag: &str,
+) -> LowBatteryToastMessage {
+    LowBatteryToastMessage {
+        title: "WireBatt 发现新版本".to_owned(),
+        body: format!("新版本 {latest_tag} 已发布（当前 v{current_version}），点击前往下载"),
+    }
+}
+
+/// Builds the localized up-to-date notification payload.
+pub fn build_update_up_to_date_toast(current_version: &str) -> LowBatteryToastMessage {
+    LowBatteryToastMessage {
+        title: "WireBatt 已是最新版本".to_owned(),
+        body: format!("当前版本 v{current_version} 已是最新"),
+    }
+}
+
+/// Builds the localized update-check failure notification payload.
+pub fn build_update_error_toast() -> LowBatteryToastMessage {
+    LowBatteryToastMessage {
+        title: "WireBatt 检查更新失败".to_owned(),
+        body: "无法连接到 GitHub，请稍后重试".to_owned(),
+    }
+}
+
+fn send_toast_xml_winrt(xml: &str) -> windows::core::Result<()> {
     // SAFETY: Standard per-thread COM MTA initialization required before WinRT API calls.
     let hr = unsafe { CoInitializeEx(Some(ptr::null()), COINIT_MULTITHREADED) };
     if hr.is_err() && hr != RPC_E_CHANGED_MODE {
         crate::log_debug!("toast CoInitializeEx returned {hr:?}");
     }
 
-    let xml = build_toast_xml(msg);
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
@@ -76,8 +116,36 @@ fn send_toast_winrt(msg: &LowBatteryToastMessage) -> windows::core::Result<()> {
 /// Displays a native Windows Toast notification; logs warnings without panicking on failure.
 pub fn send_low_battery_toast(device_name: &str, level: BatteryLevel) {
     let msg = build_low_battery_toast(device_name, level);
-    if let Err(err) = send_toast_winrt(&msg) {
+    let xml = build_toast_xml(&msg);
+    if let Err(err) = send_toast_xml_winrt(&xml) {
         crate::log_warn!("failed to display Windows Toast notification: {err}");
+    }
+}
+
+/// Displays a native Windows Toast notification announcing a new release.
+pub fn send_update_available_toast(current_version: &str, latest_tag: &str, release_url: &str) {
+    let msg = build_update_available_toast(current_version, latest_tag);
+    let xml = build_toast_xml_with_launch(&msg.title, &msg.body, Some(release_url));
+    if let Err(err) = send_toast_xml_winrt(&xml) {
+        crate::log_warn!("failed to display update-available Toast notification: {err}");
+    }
+}
+
+/// Displays a native Windows Toast notification confirming the app is up to date.
+pub fn send_update_up_to_date_toast(current_version: &str) {
+    let msg = build_update_up_to_date_toast(current_version);
+    let xml = build_toast_xml(&msg);
+    if let Err(err) = send_toast_xml_winrt(&xml) {
+        crate::log_warn!("failed to display up-to-date Toast notification: {err}");
+    }
+}
+
+/// Displays a native Windows Toast notification reporting a manual update check failure.
+pub fn send_update_error_toast() {
+    let msg = build_update_error_toast();
+    let xml = build_toast_xml(&msg);
+    if let Err(err) = send_toast_xml_winrt(&xml) {
+        crate::log_warn!("failed to display update-error Toast notification: {err}");
     }
 }
 
@@ -110,5 +178,37 @@ mod tests {
         assert!(xml.contains("<text>设备电量低</text>"));
         assert!(xml.contains("<text>Mouse &lt;Pro&gt; &amp; Co 当前电量 15%，请及时充电</text>"));
         assert!(xml.contains("ms-winsoundevent:Notification.Default"));
+    }
+
+    #[test]
+    fn builds_update_toasts_and_launch_attributes_safely() {
+        let avail = build_update_available_toast("0.2.1", "v0.3.0");
+        assert_eq!(avail.title, "WireBatt 发现新版本");
+        assert_eq!(
+            avail.body,
+            "新版本 v0.3.0 已发布（当前 v0.2.1），点击前往下载"
+        );
+
+        let xml = build_toast_xml_with_launch(
+            &avail.title,
+            &avail.body,
+            Some("https://github.com/JMechan/wirebatt/releases/tag/v0.3.0?a=1&b=2"),
+        );
+        assert!(xml.contains(
+            "activationType=\"protocol\" launch=\"https://github.com/JMechan/wirebatt/releases/tag/v0.3.0?a=1&amp;b=2\""
+        ));
+
+        let insecure_xml =
+            build_toast_xml_with_launch("T", "B", Some("http://github.com/JMechan/wirebatt"));
+        assert!(insecure_xml.contains("<toast duration=\"short\">"));
+        assert!(!insecure_xml.contains("launch="));
+
+        let up_to_date = build_update_up_to_date_toast("0.2.1");
+        assert_eq!(up_to_date.title, "WireBatt 已是最新版本");
+        assert_eq!(up_to_date.body, "当前版本 v0.2.1 已是最新");
+
+        let err = build_update_error_toast();
+        assert_eq!(err.title, "WireBatt 检查更新失败");
+        assert_eq!(err.body, "无法连接到 GitHub，请稍后重试");
     }
 }

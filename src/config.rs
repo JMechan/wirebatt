@@ -24,6 +24,8 @@ pub const DEFAULT_LOW_BATTERY_ENABLED: bool = true;
 pub const DEFAULT_LOW_BATTERY_THRESHOLD: u8 = 20;
 /// Default hysteresis percentage to avoid repeated alerts.
 pub const DEFAULT_HYSTERESIS_PERCENT: u8 = 5;
+/// Default startup update-check enablement.
+pub const DEFAULT_CHECK_UPDATES_ON_STARTUP: bool = true;
 
 /// Errors occurring during strict config loading or atomic persistence.
 #[derive(Debug, Error)]
@@ -43,8 +45,24 @@ pub struct AppConfig {
     pub general: GeneralConfig,
     pub notification: NotificationConfig,
     pub bluetooth: BluetoothConfig,
+    pub update: UpdateConfig,
     pub aliases: BTreeMap<String, String>,
     pub custom_devices: Vec<CustomDeviceConfig>,
+}
+
+/// Startup update-check settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub check_on_startup: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check_on_startup: DEFAULT_CHECK_UPDATES_ON_STARTUP,
+        }
+    }
 }
 
 /// Standard Bluetooth (Classic PnP + BLE GATT) monitoring settings.
@@ -343,6 +361,7 @@ mod tests {
         assert_eq!(cfg.custom_devices[0].pid, 0x101A);
         assert_eq!(cfg.custom_devices[0].parse_device_type(), DeviceType::Mouse);
         assert!(cfg.bluetooth.enabled);
+        assert!(cfg.update.check_on_startup);
         assert_eq!(
             cfg.bluetooth.ignored_devices,
             vec!["00:11:22:33:44:55".to_owned()]
@@ -375,6 +394,25 @@ mod tests {
         assert_eq!(loaded.general.fast_poll_interval_secs, 5);
         assert!(loaded.notification.low_battery_enabled);
         assert_eq!(loaded.notification.low_battery_threshold, 20);
+        assert!(loaded.update.check_on_startup);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_config_defaults_parses_and_round_trips() {
+        let default_cfg = parse_toml_str("").expect("empty config parses");
+        assert!(default_cfg.update.check_on_startup);
+
+        let disabled_cfg =
+            parse_toml_str("[update]\ncheck_on_startup = false\n").expect("parse disabled update");
+        assert!(!disabled_cfg.update.check_on_startup);
+
+        let dir = unique_temp_dir("update_roundtrip");
+        let cfg_path = dir.join("config.toml");
+        save_atomic(&cfg_path, &disabled_cfg).expect("save disabled update config");
+        let reloaded = load_strict(&cfg_path).expect("reload disabled update config");
+        assert!(!reloaded.update.check_on_startup);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -392,6 +430,7 @@ mod tests {
                 hysteresis_percent: 80,
             },
             bluetooth: BluetoothConfig::default(),
+            update: UpdateConfig::default(),
             aliases: BTreeMap::new(),
             custom_devices: Vec::new(),
         }

@@ -30,6 +30,8 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binary
+        env:
+          WIREBATT_VERSION: ${{ github.ref_name }}
         run: cargo build --release --locked
 
       - name: Package release artifacts

@@ -239,6 +239,22 @@ hysteresis_percent = 5
     let persisted = load_strict(&cfg_path).expect("reload saved config");
     assert_eq!(persisted.general.poll_interval_secs, 30);
 
+    // 6. Disable startup update check -> persists atomically to config.toml
+    handle
+        .send(UiCommand::SetUpdateCheckEnabled(false))
+        .expect("disable update check");
+    let ev6 = handle
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("update config saved");
+    assert!(matches!(
+        ev6,
+        ManagerEvent::ConfigSaved(c) if !c.update.check_on_startup
+    ));
+
+    let persisted = load_strict(&cfg_path).expect("reload saved update config");
+    assert!(!persisted.update.check_on_startup);
+
     handle.shutdown();
     let _ = fs::remove_dir_all(&temp_dir);
 }

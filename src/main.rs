@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{never, select, unbounded, Receiver, Sender};
 use wirebatt::config::{load_from_path, resolve_config_path};
 use wirebatt::core::manager::{spawn_manager, spawn_manager_with_wake, ManagerEvent, UiCommand};
 use wirebatt::core::model::format_watch_line;
@@ -11,6 +11,9 @@ use wirebatt::devices::build_default_registry_with_bt_push;
 use wirebatt::platform;
 use wirebatt::platform::bluetooth_notify::{BluetoothEventMonitor, BluetoothPushRegistry};
 use wirebatt::platform::device_notify::{DeviceNotifyEvent, DeviceNotifyListener};
+use wirebatt::platform::update::{
+    spawn_update_check, UpdateCheckEvent, UpdateCheckOutcome, UpdateCheckTrigger,
+};
 use wirebatt::protocols::hid_vendor::HidBusScanner;
 use wirebatt::ui::tray::{run_tray, TrayCallbacks};
 use wirebatt::{diag, parse_args, usage_text, CliMode, FileConfigBackend, LiveDiagBackend};
@@ -53,6 +56,7 @@ fn run_watch() -> ExitCode {
     let config_path = resolve_config_path();
     let config = load_from_path(&config_path);
     let bt_enabled = config.bluetooth.enabled;
+    let check_updates = config.update.check_on_startup;
     let bt_push = Arc::new(BluetoothPushRegistry::new());
     let registry = build_default_registry_with_bt_push(&config, Arc::clone(&bt_push));
     let handle = spawn_manager(
@@ -62,6 +66,14 @@ fn run_watch() -> ExitCode {
         FileConfigBackend::with_bt_push(config_path, Arc::clone(&bt_push)),
         LiveDiagBackend,
     );
+
+    let mut update_rx: Receiver<UpdateCheckEvent> = if check_updates {
+        let (tx, rx) = unbounded();
+        spawn_update_check(UpdateCheckTrigger::Startup, tx, None);
+        rx
+    } else {
+        never()
+    };
 
     let hotplug_listener = start_device_notify_listener(handle.command_sender());
     let bt_monitor = start_bluetooth_event_monitor(bt_enabled, bt_push, handle.command_sender());
@@ -74,37 +86,64 @@ fn run_watch() -> ExitCode {
     }
 
     println!("WireBatt --watch started. Press Ctrl+C to exit.");
-    while let Ok(event) = handle.events().recv() {
-        match event {
-            ManagerEvent::DevicesUpdated(devices) => {
-                if devices.is_empty() {
-                    println!("[watch] 未检测到已支持的无线设备");
-                } else {
-                    for dev in &devices {
-                        println!("[watch] {}", format_watch_line(dev));
+    loop {
+        select! {
+            recv(handle.events()) -> msg => {
+                let Ok(event) = msg else {
+                    break;
+                };
+                match event {
+                    ManagerEvent::DevicesUpdated(devices) => {
+                        if devices.is_empty() {
+                            println!("[watch] 未检测到已支持的无线设备");
+                        } else {
+                            for dev in &devices {
+                                println!("[watch] {}", format_watch_line(dev));
+                            }
+                        }
+                    }
+                    ManagerEvent::LowBatteryTriggered {
+                        device_id,
+                        device_name,
+                        level,
+                    } => {
+                        println!(
+                            "[ALERT] 设备电量低: {device_name} ({device_id}) 当前电量 {}",
+                            level.display_short()
+                        );
+                    }
+                    ManagerEvent::ConfigSaved(cfg) => {
+                        println!(
+                            "[config] poll={}s alert={} ({}%) update={}",
+                            cfg.general.poll_interval_secs,
+                            cfg.notification.low_battery_enabled,
+                            cfg.notification.low_battery_threshold,
+                            cfg.update.check_on_startup
+                        );
+                    }
+                    ManagerEvent::DiagExported(res) => {
+                        println!("[diag] exported: {res:?}");
                     }
                 }
             }
-            ManagerEvent::LowBatteryTriggered {
-                device_id,
-                device_name,
-                level,
-            } => {
-                println!(
-                    "[ALERT] 设备电量低: {device_name} ({device_id}) 当前电量 {}",
-                    level.display_short()
-                );
-            }
-            ManagerEvent::ConfigSaved(cfg) => {
-                println!(
-                    "[config] poll={}s alert={} ({}%)",
-                    cfg.general.poll_interval_secs,
-                    cfg.notification.low_battery_enabled,
-                    cfg.notification.low_battery_threshold
-                );
-            }
-            ManagerEvent::DiagExported(res) => {
-                println!("[diag] exported: {res:?}");
+            recv(update_rx) -> msg => {
+                if let Ok(update_ev) = msg {
+                    match update_ev.result {
+                        Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                            println!(
+                                "[update] 发现新版本: {} (当前 v{}) -> {}",
+                                info.tag_name,
+                                wirebatt::app_version(),
+                                info.release_url
+                            );
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { .. }) => {}
+                        Err(err) => {
+                            wirebatt::log_warn!("startup update check failed: {err}");
+                        }
+                    }
+                }
+                update_rx = never();
             }
         }
     }
@@ -142,7 +181,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliMode::Version => {
-            println!("wirebatt {}", env!("CARGO_PKG_VERSION"));
+            println!("wirebatt {}", wirebatt::app_version());
             ExitCode::SUCCESS
         }
         CliMode::Diag { output } => {
@@ -191,6 +230,8 @@ fn run_tray_mode() -> ExitCode {
     let hotplug_listener = start_device_notify_listener(handle.command_sender());
     let bt_monitor = start_bluetooth_event_monitor(bt_enabled, bt_push, handle.command_sender());
 
+    let (update_tx, update_rx) = unbounded();
+    let wake_update_ev = Arc::clone(&wake_event);
     let callbacks = TrayCallbacks {
         on_low_battery: Box::new(|name, level| {
             platform::toast::send_low_battery_toast(name, level);
@@ -200,9 +241,49 @@ fn run_tray_mode() -> ExitCode {
             platform::autostart::set_autostart_enabled(enable)?;
             Ok(platform::autostart::is_autostart_enabled())
         }),
+        on_check_update: Box::new(move |trigger| {
+            spawn_update_check(
+                trigger,
+                update_tx.clone(),
+                Some(Arc::clone(&wake_update_ev)),
+            );
+        }),
+        on_update_event: Box::new(|event| match &event.result {
+            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                platform::toast::send_update_available_toast(
+                    wirebatt::app_version(),
+                    &info.tag_name,
+                    &info.release_url,
+                );
+            }
+            Ok(UpdateCheckOutcome::UpToDate { current_version })
+                if event.trigger == UpdateCheckTrigger::Manual =>
+            {
+                platform::toast::send_update_up_to_date_toast(current_version);
+            }
+            Ok(UpdateCheckOutcome::UpToDate { .. }) => {}
+            Err(err) => {
+                wirebatt::log_warn!("update check failed: {err}");
+                if event.trigger == UpdateCheckTrigger::Manual {
+                    platform::toast::send_update_error_toast();
+                }
+            }
+        }),
+        on_open_url: Box::new(|url| {
+            if let Err(err) = platform::update::open_release_url(url) {
+                wirebatt::log_warn!("failed to open release URL {url}: {err}");
+            }
+        }),
     };
 
-    let result = run_tray(&handle, config_path, config, callbacks, wake_event);
+    let result = run_tray(
+        &handle,
+        config_path,
+        config,
+        callbacks,
+        wake_event,
+        update_rx,
+    );
     if let Some(monitor) = bt_monitor {
         monitor.stop();
     }

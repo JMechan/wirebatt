@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod bluetooth_notify;
 pub mod device_notify;
 pub mod toast;
+pub mod update;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};

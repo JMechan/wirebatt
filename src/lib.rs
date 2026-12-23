@@ -157,9 +157,39 @@ where
     }
 }
 
+/// Normalizes a version string by trimming whitespace and stripping an optional leading `v`/`V`.
+pub fn normalize_version_str(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+/// Returns the active application version string, preferring `WIREBATT_VERSION` when non-empty.
+pub fn app_version() -> &'static str {
+    let raw = match option_env!("WIREBATT_VERSION") {
+        Some(ver) if !normalize_version_str(ver).is_empty() => ver,
+        _ => env!("CARGO_PKG_VERSION"),
+    };
+    normalize_version_str(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_version_strings_and_exposes_app_version() {
+        assert_eq!(normalize_version_str("v0.2.1"), "0.2.1");
+        assert_eq!(normalize_version_str("V1.0.0-beta.1"), "1.0.0-beta.1");
+        assert_eq!(normalize_version_str("  0.2.1  "), "0.2.1");
+        assert_eq!(normalize_version_str("v"), "");
+        assert_eq!(normalize_version_str(""), "");
+        assert!(!app_version().is_empty());
+        assert!(!app_version().starts_with('v'));
+        assert!(!app_version().starts_with('V'));
+    }
 
     #[test]
     fn parses_default_tray_mode() {
