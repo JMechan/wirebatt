@@ -2,8 +2,14 @@
 
 pub mod atk;
 pub mod bluetooth;
+pub mod corsair;
 pub mod gamesir;
+pub mod hyperx;
 pub mod leadjoy;
+pub mod logitech;
+pub mod playstation;
+pub mod razer;
+pub mod steelseries;
 
 use std::sync::Arc;
 
@@ -25,8 +31,18 @@ pub fn build_default_registry_with_bt_push(
 ) -> ProviderRegistry {
     let mut registry = ProviderRegistry::new();
     registry.register(Box::new(atk::AtkProvider::from_config(config)));
+    registry.register(Box::new(logitech::LogitechProvider::from_config(config)));
+    registry.register(Box::new(razer::RazerProvider::from_config(config)));
+    registry.register(Box::new(steelseries::SteelSeriesProvider::from_config(
+        config,
+    )));
+    registry.register(Box::new(corsair::CorsairProvider::from_config(config)));
+    registry.register(Box::new(hyperx::HyperXProvider::from_config(config)));
     registry.register(Box::new(gamesir::GameSirHidProvider::from_config(config)));
     registry.register(Box::new(leadjoy::LeadJoyHidProvider::from_config(config)));
+    registry.register(Box::new(playstation::PlayStationProvider::from_config(
+        config,
+    )));
     registry.register(Box::new(
         bluetooth::BluetoothProvider::from_config_with_push(config, bt_push),
     ));

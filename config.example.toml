@@ -31,6 +31,8 @@ check_on_startup = true
 "373b:1216" = "ATK 蜻蜓 A9 Plus"
 
 # 外部设备注册表：复用已有协议，无需改代码
+# 支持的 protocol：compx_nordic52 / compx_nordic54 / logitech_hidpp / razer_feature /
+# steelseries_hid / corsair_bragi / hyperx_hid / playstation_hid / gamesir_sapjoy / leadjoy_hid
 [[custom_devices]]
 name = "ATK X1 Pro"
 device_type = "mouse"

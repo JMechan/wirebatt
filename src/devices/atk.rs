@@ -18,6 +18,24 @@ use crate::protocols::hid_vendor::{
 
 /// Known Vendor IDs for ATK / VGN 2.4G receivers.
 pub const ATK_VIDS: [u16; 2] = [0x373B, 0x3554];
+/// Additional Vendor IDs speaking the 17-byte Compx mouse protocol (Pulsar, Kysona, HECATE, HATOR).
+pub const COMPX_EXTRA_VIDS: [u16; 4] = [0x3710, 0x3770, 0x35BB, 0x379A];
+
+/// Returns `true` when `(vid, pid)` belongs to a non-Compx device sharing one of the scanned VIDs
+/// (such as BY keyboards, ATK serial headsets, Pulsar keyboards, or non-mouse HECATE/HATOR products).
+pub fn is_excluded_non_compx(vid: u16, pid: u16) -> bool {
+    match vid {
+        0x3554 => matches!(pid, 0xFA09 | 0xFB40),
+        0x373B => matches!(
+            pid,
+            0x1028 | 0x1029 | 0x11CA | 0x11CB | 0x1203 | 0x1204 | 0x120C | 0x1261
+        ),
+        0x3710 => matches!(pid, 0x2402..=0x2408 | 0x2502..=0x2507 | 0x8601 | 0xF003),
+        0x35BB => !matches!(pid, 0xD3FA..=0xD3FD),
+        0x379A => !matches!(pid, 0x3328 | 0x0CEC | 0x3319),
+        _ => false,
+    }
+}
 
 /// Factory callback that opens a [`HidTransport`] for a given OS device path.
 pub type TransportFactory =
@@ -140,7 +158,9 @@ impl AtkProvider {
             return None;
         }
 
-        if ATK_VIDS.contains(&info.vendor_id) {
+        if ATK_VIDS.contains(&info.vendor_id)
+            && !is_excluded_non_compx(info.vendor_id, info.product_id)
+        {
             if info.usage_page == compx_nordic54::USAGE_PAGE && info.usage == compx_nordic54::USAGE
             {
                 let name = self.resolve_display_name(&id, info, None);
@@ -151,6 +171,15 @@ impl AtkProvider {
                 let name = self.resolve_display_name(&id, info, None);
                 return Some((name, DeviceType::Mouse, AtkProtocol::CompxNordic52));
             }
+        }
+
+        if COMPX_EXTRA_VIDS.contains(&info.vendor_id)
+            && !is_excluded_non_compx(info.vendor_id, info.product_id)
+            && info.usage_page == compx_nordic52::USAGE_PAGE
+            && info.usage == compx_nordic52::USAGE
+        {
+            let name = self.resolve_display_name(&id, info, None);
+            return Some((name, DeviceType::Mouse, AtkProtocol::CompxNordic52));
         }
 
         None
@@ -393,5 +422,39 @@ mod tests {
 
         let s_custom = handles[1].poll().expect("custom 17B poll");
         assert_eq!(s_custom.level, BatteryLevel::Percent(86));
+    }
+
+    #[test]
+    fn extra_compx_vids_match_mice_and_exclude_keyboards_and_headsets() {
+        let config = AppConfig::default();
+        let factory: TransportFactory = Arc::new(|_| {
+            Ok(Box::new(StubTransport {
+                responses: Mutex::new(Vec::new()),
+            }))
+        });
+        let provider = AtkProvider::with_factory(&config, factory);
+
+        let bus = BusSnapshot::from_hid_devices(vec![
+            atk_hid(0x3710, 0x5406, 0xFF02, 0x0002), // Pulsar mouse dongle -> matched
+            atk_hid(0x3710, 0x2402, 0xFF02, 0x0002), // Pulsar keyboard -> excluded
+            atk_hid(0x3770, 0x1001, 0xFF02, 0x0002), // Kysona mouse -> matched
+            atk_hid(0x35BB, 0xD3FB, 0xFF02, 0x0002), // HECATE mouse dongle -> matched
+            atk_hid(0x35BB, 0xA009, 0xFF02, 0x0002), // HECATE headset -> excluded
+            atk_hid(0x379A, 0x3328, 0xFF02, 0x0002), // HATOR Quasar 3 -> matched
+            atk_hid(0x379A, 0x9999, 0xFF02, 0x0002), // HATOR non-mouse -> excluded
+            atk_hid(0x3554, 0xFA09, 0xFF02, 0x0002), // BY keyboard receiver -> excluded
+        ]);
+
+        let handles = provider.discover(&bus);
+        let ids: Vec<&str> = handles.iter().map(|h| h.id()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "atk:3710:5406",
+                "atk:3770:1001",
+                "atk:35bb:d3fb",
+                "atk:379a:3328",
+            ]
+        );
     }
 }

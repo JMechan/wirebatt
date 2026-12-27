@@ -562,3 +562,308 @@ enabled = true
     handle.shutdown();
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn multi_vendor_hid_protocols_flow() {
+    use wirebatt::devices::corsair::CorsairProvider;
+    use wirebatt::devices::hyperx::HyperXProvider;
+    use wirebatt::devices::logitech::LogitechProvider;
+    use wirebatt::devices::playstation::PlayStationProvider;
+    use wirebatt::devices::razer::RazerProvider;
+    use wirebatt::devices::steelseries::SteelSeriesProvider;
+    use wirebatt::protocols::razer_feature::{compute_crc, REPORT_LEN as RAZER_REPORT_LEN};
+
+    struct MultiVendorMock {
+        path: String,
+        replies: Mutex<VecDeque<Vec<u8>>>,
+        razer_last: Option<[u8; RAZER_REPORT_LEN]>,
+    }
+
+    fn razer_reply(
+        status: u8,
+        tid: u8,
+        class: u8,
+        cmd_id: u8,
+        data_size: u8,
+        args: &[u8],
+    ) -> [u8; RAZER_REPORT_LEN] {
+        let mut payload = [0u8; 90];
+        payload[0] = status;
+        payload[1] = tid;
+        payload[5] = data_size;
+        payload[6] = class;
+        payload[7] = cmd_id;
+        payload[8..8 + args.len()].copy_from_slice(args);
+        payload[88] = compute_crc(&payload);
+        let mut full = [0u8; RAZER_REPORT_LEN];
+        full[1..].copy_from_slice(&payload);
+        full
+    }
+
+    impl HidTransport for MultiVendorMock {
+        fn write_and_read(
+            &mut self,
+            _request: &[u8],
+            response: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, DeviceError> {
+            let pkt = self
+                .replies
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .ok_or(DeviceError::Timeout)?;
+            let n = pkt.len().min(response.len());
+            response[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
+        }
+
+        fn write_only(&mut self, _request: &[u8]) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        fn read_next(
+            &mut self,
+            response: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, DeviceError> {
+            if self.path.contains("dualsense") {
+                let mut f = vec![0u8; 64];
+                f[0] = 0x01;
+                f[53] = 0x01; // 15% discharging (status=0, level=1) -> triggers low battery alert
+                response[..f.len()].copy_from_slice(&f);
+                return Ok(f.len());
+            }
+            let pkt = self
+                .replies
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .ok_or(DeviceError::Timeout)?;
+            let n = pkt.len().min(response.len());
+            response[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
+        }
+
+        fn send_feature_report(&mut self, data: &[u8]) -> Result<(), DeviceError> {
+            let tid = data[2];
+            let class = data[7];
+            let cmd = data[8];
+            self.razer_last = if class == 0x00 && cmd == 0xBF {
+                Some(razer_reply(0x05, tid, class, cmd, 0x31, &[]))
+            } else if tid == 0x1F && class == 0x07 && cmd == 0x80 {
+                Some(razer_reply(0x02, tid, class, cmd, 0x02, &[0, 204])) // 80%
+            } else if tid == 0x1F && class == 0x07 && cmd == 0x84 {
+                Some(razer_reply(0x02, tid, class, cmd, 0x02, &[0, 1])) // charging
+            } else {
+                Some(razer_reply(0x05, tid, class, cmd, data[6], &[]))
+            };
+            Ok(())
+        }
+
+        fn get_feature_report(&mut self, buf: &mut [u8]) -> Result<usize, DeviceError> {
+            let reply = self.razer_last.take().ok_or(DeviceError::Timeout)?;
+            buf[..RAZER_REPORT_LEN].copy_from_slice(&reply);
+            Ok(RAZER_REPORT_LEN)
+        }
+
+        fn flush_input(&mut self) {}
+    }
+
+    let factory: TransportFactory = Arc::new(|path| {
+        let replies = if path.contains("logitech") {
+            let mut q = VecDeque::new();
+            q.push_back(vec![0x11, 0x01, 0x00, 0x1A, 4, 2, 0x5A]); // slot 1 ping
+            q.push_back(vec![0x11, 0x01, 0x00, 0x0A, 0x03, 0, 0]); // DEVICE_NAME idx
+            q.push_back(vec![0x11, 0x01, 0x03, 0x0A, 5, 0, 0]); // name len 5
+            q.push_back(vec![
+                0x11, 0x01, 0x03, 0x1A, b'G', b'P', b'X', b' ', b'2', 0,
+            ]);
+            q.push_back(vec![0x11, 0x01, 0x03, 0x2A, 0x03, 0, 0]); // Mouse
+            q.push_back(vec![0x11, 0x01, 0x00, 0x0A, 0x00, 0, 0]); // no DEVICE_INFO
+            q.push_back(vec![0x11, 0x01, 0x00, 0x0A, 0x06, 0, 0]); // UNIFIED_BATTERY idx
+            q.push_back(vec![0x11, 0x01, 0x06, 0x1A, 90, 0x04, 0]); // 90% discharging
+            for slot in 2..=6u8 {
+                q.push_back(vec![0x10, slot, 0x8F, 0x00, 0x1A, 0x09, 0]);
+            }
+            q
+        } else if path.contains("steelseries") {
+            VecDeque::from(vec![vec![0x00, 0x00, 3, 0x03]]) // Nova 7 discrete 3 -> 75%
+        } else if path.contains("corsair") {
+            VecDeque::from(vec![vec![0xC9, 0x64, 60, 0x00, 0x01]]) // Void 60%
+        } else if path.contains("hyperx") {
+            VecDeque::from(vec![
+                vec![0x66, 0x82, 0x01, 0, 0],
+                vec![0x66, 0x8A, 0x00, 0, 0],
+                vec![0x66, 0x89, 0x0F, 0xA0, 48],
+            ])
+        } else {
+            VecDeque::new()
+        };
+        Ok(Box::new(MultiVendorMock {
+            path: path.to_owned(),
+            replies: Mutex::new(replies),
+            razer_last: None,
+        }))
+    });
+
+    let config = parse_toml_str(
+        r#"
+[notification]
+low_battery_enabled = true
+low_battery_threshold = 20
+hysteresis_percent = 5
+"#,
+    )
+    .expect("config");
+
+    let mut registry = ProviderRegistry::new();
+    registry.register(Box::new(LogitechProvider::with_factory(
+        &config,
+        Arc::clone(&factory),
+    )));
+    registry.register(Box::new(RazerProvider::with_factory(
+        &config,
+        Arc::clone(&factory),
+    )));
+    registry.register(Box::new(PlayStationProvider::with_factory(
+        &config,
+        Arc::clone(&factory),
+    )));
+    registry.register(Box::new(SteelSeriesProvider::with_factory(
+        &config,
+        Arc::clone(&factory),
+    )));
+    registry.register(Box::new(CorsairProvider::with_factory(
+        &config,
+        Arc::clone(&factory),
+    )));
+    registry.register(Box::new(HyperXProvider::with_factory(&config, factory)));
+
+    let scanner = MockBus {
+        devices: vec![
+            HidDeviceInfo {
+                path: r"mock://logitech/hid#vid_046d&pid_c547&mi_02&col02#8&1&0&0001#{guid}"
+                    .to_owned(),
+                vendor_id: 0x046D,
+                product_id: 0xC547,
+                usage_page: 0xFF00,
+                usage: 0x0002,
+                interface_number: 2,
+                manufacturer: Some("Logitech".to_owned()),
+                product: Some("USB Receiver".to_owned()),
+                serial_number: None,
+            },
+            HidDeviceInfo {
+                path: "mock://razer/viper".to_owned(),
+                vendor_id: 0x1532,
+                product_id: 0x00A6,
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                interface_number: 0,
+                manufacturer: Some("Razer".to_owned()),
+                product: Some("Razer Viper V2 Pro Wireless Receiver".to_owned()),
+                serial_number: None,
+            },
+            HidDeviceInfo {
+                path: "mock://dualsense/usb".to_owned(),
+                vendor_id: 0x054C,
+                product_id: 0x0CE6,
+                usage_page: 0x0001,
+                usage: 0x0005,
+                interface_number: 3,
+                manufacturer: Some("Sony".to_owned()),
+                product: Some("DualSense".to_owned()),
+                serial_number: None,
+            },
+            HidDeviceInfo {
+                path: "mock://steelseries/nova7".to_owned(),
+                vendor_id: 0x1038,
+                product_id: 0x2202,
+                usage_page: 0xFFC0,
+                usage: 0x0001,
+                interface_number: 3,
+                manufacturer: Some("SteelSeries".to_owned()),
+                product: Some("Arctis Nova 7".to_owned()),
+                serial_number: None,
+            },
+            HidDeviceInfo {
+                path: "mock://corsair/void".to_owned(),
+                vendor_id: 0x1B1C,
+                product_id: 0x0A55,
+                usage_page: 0xFFC5,
+                usage: 0x0001,
+                interface_number: 3,
+                manufacturer: Some("Corsair".to_owned()),
+                product: Some("CORSAIR VOID ELITE".to_owned()),
+                serial_number: None,
+            },
+            HidDeviceInfo {
+                path: "mock://hyperx/cloud3".to_owned(),
+                vendor_id: 0x03F0,
+                product_id: 0x0FCC,
+                usage_page: 0xFF13,
+                usage: 0x0001,
+                interface_number: 3,
+                manufacturer: Some("HP".to_owned()),
+                product: Some("HyperX Cloud III Wireless".to_owned()),
+                serial_number: None,
+            },
+        ],
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!("wirebatt_multi_e2e_{}", std::process::id()));
+    let cfg_path = temp_dir.join("config.toml");
+    save_atomic(&cfg_path, &config).expect("save config");
+
+    let handle = spawn_manager(
+        scanner,
+        registry,
+        config,
+        FileConfigBackend::new(cfg_path),
+        NoopDiag,
+    );
+
+    let mut devs_opt = None;
+    let mut got_ps_low_alert = false;
+    for _ in 0..2 {
+        match handle
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .expect("event")
+        {
+            ManagerEvent::DevicesUpdated(devs) => devs_opt = Some(devs),
+            ManagerEvent::LowBatteryTriggered {
+                device_id,
+                level: BatteryLevel::Percent(15),
+                ..
+            } if device_id == "ps:0ce6:usb" => got_ps_low_alert = true,
+            _ => {}
+        }
+    }
+
+    let devs = devs_opt.expect("devices updated");
+    assert_eq!(devs.len(), 6);
+    assert!(devs
+        .iter()
+        .any(|d| d.id == "logi:c547:1" && d.level == BatteryLevel::Percent(90)));
+    assert!(devs.iter().any(|d| d.id == "razer:00a6"
+        && d.level == BatteryLevel::Percent(80)
+        && d.state == PowerState::Charging));
+    assert!(devs
+        .iter()
+        .any(|d| d.id == "ps:0ce6:usb" && d.level == BatteryLevel::Percent(15)));
+    assert!(devs
+        .iter()
+        .any(|d| d.id == "steelseries:2202" && d.level == BatteryLevel::Percent(75)));
+    assert!(devs
+        .iter()
+        .any(|d| d.id == "corsair:0a55" && d.level == BatteryLevel::Percent(60)));
+    assert!(devs
+        .iter()
+        .any(|d| d.id == "hyperx:0fcc" && d.level == BatteryLevel::Percent(48)));
+    assert!(got_ps_low_alert);
+
+    handle.shutdown();
+    let _ = fs::remove_dir_all(&temp_dir);
+}

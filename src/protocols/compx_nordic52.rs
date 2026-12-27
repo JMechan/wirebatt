@@ -7,6 +7,8 @@ use crate::protocols::hid_vendor::{HidTransport, DEFAULT_HID_TIMEOUT_MS};
 pub const REPORT_LEN: usize = 17;
 /// HID Report ID used by ATK v1.
 pub const REPORT_ID: u8 = 0x08;
+/// Sub-command byte for online connection status query.
+pub const CMD_ONLINE: u8 = 0x03;
 /// Sub-command byte for battery status query.
 pub const CMD_BATTERY: u8 = 0x04;
 /// Vendor HID Usage Page for ATK v1 control collection.
@@ -30,12 +32,10 @@ pub fn compute_checksum(prefix: &[u8; 16]) -> u8 {
     0x55u8.wrapping_sub(sum)
 }
 
-/// Builds the 17-byte ATK v1 battery query packet:
-/// `08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49`.
-pub fn build_battery_query() -> [u8; REPORT_LEN] {
+fn build_command(cmd: u8) -> [u8; REPORT_LEN] {
     let mut prefix = [0u8; 16];
     prefix[0] = REPORT_ID;
-    prefix[1] = CMD_BATTERY;
+    prefix[1] = cmd;
 
     let mut packet = [0u8; REPORT_LEN];
     packet[..16].copy_from_slice(&prefix);
@@ -43,13 +43,23 @@ pub fn build_battery_query() -> [u8; REPORT_LEN] {
     packet
 }
 
-/// Parses a 17-byte (or 16-byte report-ID-stripped) ATK v1 battery response.
-pub fn parse_battery_response(raw: &[u8]) -> Result<AtkBatteryReading, DeviceError> {
+/// Builds the 17-byte Compx online-status query packet (`cmd = 0x03`).
+pub fn build_online_query() -> [u8; REPORT_LEN] {
+    build_command(CMD_ONLINE)
+}
+
+/// Builds the 17-byte ATK v1 battery query packet:
+/// `08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49`.
+pub fn build_battery_query() -> [u8; REPORT_LEN] {
+    build_command(CMD_BATTERY)
+}
+
+fn normalize_response(raw: &[u8], expected_cmd: u8) -> Result<[u8; REPORT_LEN], DeviceError> {
     let normalized: [u8; REPORT_LEN] = if raw.len() >= REPORT_LEN {
         let mut buf = [0u8; REPORT_LEN];
         buf.copy_from_slice(&raw[..REPORT_LEN]);
         buf
-    } else if raw.len() == REPORT_LEN - 1 && raw[0] == CMD_BATTERY {
+    } else if raw.len() == REPORT_LEN - 1 && raw[0] == expected_cmd {
         let mut buf = [0u8; REPORT_LEN];
         buf[0] = REPORT_ID;
         buf[1..REPORT_LEN].copy_from_slice(raw);
@@ -61,12 +71,24 @@ pub fn parse_battery_response(raw: &[u8]) -> Result<AtkBatteryReading, DeviceErr
         )));
     };
 
-    if normalized[0] != REPORT_ID || normalized[1] != CMD_BATTERY {
+    if normalized[0] != REPORT_ID || normalized[1] != expected_cmd {
         return Err(DeviceError::InvalidResponse(format!(
             "unexpected report header {:02X} {:02X}",
             normalized[0], normalized[1]
         )));
     }
+    Ok(normalized)
+}
+
+/// Parses a 17-byte (or 16-byte report-ID-stripped) Compx online-status response.
+pub fn parse_online_response(raw: &[u8]) -> Result<bool, DeviceError> {
+    let normalized = normalize_response(raw, CMD_ONLINE)?;
+    Ok(normalized[6] != 0)
+}
+
+/// Parses a 17-byte (or 16-byte report-ID-stripped) ATK v1 battery response.
+pub fn parse_battery_response(raw: &[u8]) -> Result<AtkBatteryReading, DeviceError> {
+    let normalized = normalize_response(raw, CMD_BATTERY)?;
 
     let level_percent = normalized[6];
     if level_percent > 100 {
@@ -89,8 +111,18 @@ pub fn parse_battery_response(raw: &[u8]) -> Result<AtkBatteryReading, DeviceErr
     })
 }
 
+/// Executes a synchronous online-status query over a [`HidTransport`].
+pub fn query_online<T: HidTransport + ?Sized>(transport: &mut T) -> Result<bool, DeviceError> {
+    let request = build_online_query();
+    let mut response = [0u8; REPORT_LEN];
+    let len = transport.write_and_read(&request, &mut response, DEFAULT_HID_TIMEOUT_MS)?;
+    parse_online_response(&response[..len])
+}
+
 /// Executes a synchronous battery query over a [`HidTransport`].
-pub fn query_battery<T: HidTransport>(transport: &mut T) -> Result<AtkBatteryReading, DeviceError> {
+pub fn query_battery<T: HidTransport + ?Sized>(
+    transport: &mut T,
+) -> Result<AtkBatteryReading, DeviceError> {
     let request = build_battery_query();
     let mut response = [0u8; REPORT_LEN];
     let len = transport.write_and_read(&request, &mut response, DEFAULT_HID_TIMEOUT_MS)?;
@@ -202,5 +234,33 @@ mod tests {
             query_battery(&mut timeout_transport),
             Err(DeviceError::Timeout)
         );
+    }
+
+    #[test]
+    fn builds_and_parses_online_query_responses() {
+        let req = build_online_query();
+        assert_eq!(
+            req,
+            [
+                0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x4A
+            ]
+        );
+        let online = [
+            0x08, 0x03, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x49,
+        ];
+        assert_eq!(parse_online_response(&online), Ok(true));
+        let offline = [
+            0x08, 0x03, 0, 0, 0, 0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4A,
+        ];
+        assert_eq!(parse_online_response(&offline), Ok(false));
+        let stripped = [0x03, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_online_response(&stripped), Ok(true));
+
+        let mut transport = MockTransport {
+            expected_req: req,
+            response: Ok(online.to_vec()),
+        };
+        assert_eq!(query_online(&mut transport), Ok(true));
     }
 }

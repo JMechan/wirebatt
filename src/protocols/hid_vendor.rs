@@ -68,6 +68,37 @@ pub trait HidTransport: Send {
     fn read_next(&mut self, _response: &mut [u8], _timeout_ms: i32) -> Result<usize, DeviceError> {
         Err(DeviceError::Timeout)
     }
+
+    /// Writes `request` without waiting for a response report.
+    fn write_only(&mut self, _request: &[u8]) -> Result<(), DeviceError> {
+        Err(DeviceError::Unsupported(
+            "write_only not implemented".to_owned(),
+        ))
+    }
+
+    /// Sends a HID Feature report over the control endpoint.
+    fn send_feature_report(&mut self, _data: &[u8]) -> Result<(), DeviceError> {
+        Err(DeviceError::Unsupported(
+            "send_feature_report not implemented".to_owned(),
+        ))
+    }
+
+    /// Reads a HID Feature report over the control endpoint (`buf[0]` holds the Report ID).
+    fn get_feature_report(&mut self, _buf: &mut [u8]) -> Result<usize, DeviceError> {
+        Err(DeviceError::Unsupported(
+            "get_feature_report not implemented".to_owned(),
+        ))
+    }
+
+    /// Drains any stale queued input reports using non-blocking reads.
+    fn flush_input(&mut self) {
+        let mut drain = [0u8; 64];
+        for _ in 0..16 {
+            if self.read_next(&mut drain, 0).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 /// Real `hidapi` implementation of [`HidTransport`].
@@ -133,6 +164,25 @@ impl HidTransport for HidApiTransport {
 
     fn read_next(&mut self, response: &mut [u8], timeout_ms: i32) -> Result<usize, DeviceError> {
         self.read_passive(response, timeout_ms)
+    }
+
+    fn write_only(&mut self, request: &[u8]) -> Result<(), DeviceError> {
+        self.device
+            .write(request)
+            .map(|_| ())
+            .map_err(|e| DeviceError::Io(format!("hid write failed: {e}")))
+    }
+
+    fn send_feature_report(&mut self, data: &[u8]) -> Result<(), DeviceError> {
+        self.device
+            .send_feature_report(data)
+            .map_err(|e| DeviceError::Io(format!("hid send_feature_report failed: {e}")))
+    }
+
+    fn get_feature_report(&mut self, buf: &mut [u8]) -> Result<usize, DeviceError> {
+        self.device
+            .get_feature_report(buf)
+            .map_err(|e| DeviceError::Io(format!("hid get_feature_report failed: {e}")))
     }
 }
 

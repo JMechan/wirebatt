@@ -61,6 +61,23 @@ pub fn classify_suspect(info: &HidDeviceInfo) -> Option<&'static str> {
         || name_lower.contains("liteemf");
     let is_vendor = info.usage_page >= 0xFF00;
 
+    if is_vendor {
+        match info.vendor_id {
+            0x046D => return Some("SUSPECT: Logitech HID++"),
+            0x1532 => return Some("SUSPECT: Razer Vendor HID"),
+            0x1038 => return Some("SUSPECT: SteelSeries Vendor HID"),
+            0x1B1C => return Some("SUSPECT: Corsair Vendor HID"),
+            0x03F0 | 0x0951 => return Some("SUSPECT: HyperX Vendor HID"),
+            0x3710 => return Some("SUSPECT: Pulsar (Compx) Vendor HID"),
+            0x3770 => return Some("SUSPECT: Kysona (Compx) Vendor HID"),
+            _ => {}
+        }
+    }
+
+    if crate::devices::playstation::is_playstation_gamepad_hid(info) {
+        return Some("SUSPECT: PlayStation Controller");
+    }
+
     match (is_atk, is_gamesir, is_leadjoy, is_vendor) {
         (true, _, _, true) => Some("SUSPECT: ATK + Vendor HID"),
         (true, _, _, false) => Some("SUSPECT: ATK"),
@@ -540,6 +557,42 @@ mod tests {
 
         let std_kb = mk_hid(0x046D, 0xC52B, 0x0001, 0x0006, Some("Keyboard"));
         assert_eq!(classify_suspect(&std_kb), None);
+    }
+
+    #[test]
+    fn classifies_new_vendor_hid_protocols_and_playstation_controllers() {
+        assert_eq!(
+            classify_suspect(&mk_hid(0x046D, 0xC547, 0xFF00, 0x0002, Some("Receiver"))),
+            Some("SUSPECT: Logitech HID++")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x1532, 0x00A6, 0xFF00, 0x0001, Some("Razer"))),
+            Some("SUSPECT: Razer Vendor HID")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x1038, 0x2202, 0xFFC0, 0x0001, Some("Nova 7"))),
+            Some("SUSPECT: SteelSeries Vendor HID")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x1B1C, 0x1BDC, 0xFF42, 0x0001, Some("Slipstream"))),
+            Some("SUSPECT: Corsair Vendor HID")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x03F0, 0x0FCC, 0xFF13, 0x0001, Some("Cloud III"))),
+            Some("SUSPECT: HyperX Vendor HID")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x054C, 0x0CE6, 0x0001, 0x0005, Some("DualSense"))),
+            Some("SUSPECT: PlayStation Controller")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x3710, 0x5406, 0xFF02, 0x0002, Some("Pulsar"))),
+            Some("SUSPECT: Pulsar (Compx) Vendor HID")
+        );
+        assert_eq!(
+            classify_suspect(&mk_hid(0x3770, 0x1001, 0xFF02, 0x0002, Some("Kysona"))),
+            Some("SUSPECT: Kysona (Compx) Vendor HID")
+        );
     }
 
     #[test]
